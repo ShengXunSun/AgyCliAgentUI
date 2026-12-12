@@ -18,6 +18,7 @@ import {
 import { BibiboboVoiceOutput } from '../audio/BibiboboVoiceOutput.js';
 import type { VoiceSettings } from '../audio/VoiceOutput.js';
 import type { AvatarTransformConfig } from '../avatar/AvatarAdapter.js';
+import { pickNextPetQuip } from '../avatar/petQuips.js';
 import type { AuthPromptState, SetupPromptState } from '../components/AuthGate.js';
 
 export interface ChatMessage {
@@ -163,6 +164,7 @@ export interface CompanionController {
   deleteLoop(id: string): void;
   dismissToast(id: string): void;
   previewMood(mood: AvatarMood): void;
+  pokePet(): void;
   testVoice(sampleText: string): void;
   subscribeMouth(cb: (amount: number, vowel?: MouthVowel) => void): () => void;
   uploadWallpaper(file: File): Promise<void>;
@@ -205,6 +207,7 @@ export function useCompanion(): CompanionController {
   const voiceRef = useRef<BibiboboVoiceOutput | null>(null);
   const turnStateRef = useRef<TurnState>(INITIAL_TURN_STATE);
   const deferredToastsRef = useRef<Array<LoopToast & { announceAudio: boolean }>>([]);
+  const lastQuipIdxRef = useRef(-1);
 
   turnStateRef.current = turnState;
 
@@ -621,6 +624,19 @@ export function useCompanion(): CompanionController {
     setTurnState((prev) => reduceTurnState(prev, { kind: 'mood_updated', mood }));
   }, []);
 
+  const pokePet = useCallback(() => {
+    const current = turnStateRef.current;
+    if (current.activeTurnId !== null || current.phase === 'awaiting_permission') {
+      return;
+    }
+    const next = pickNextPetQuip(lastQuipIdxRef.current);
+    lastQuipIdxRef.current = next.index;
+    voiceRef.current?.interrupt();
+    setTurnState((prev) => reduceTurnState(prev, { kind: 'mood_updated', mood: 'happy' }));
+    setSubtitle(next.text);
+    voiceRef.current?.enqueue(next.text);
+  }, []);
+
   const testVoice = useCallback((sampleText: string) => {
     voiceRef.current?.interrupt();
     setSubtitle(sampleText);
@@ -726,6 +742,7 @@ export function useCompanion(): CompanionController {
     deleteLoop,
     dismissToast,
     previewMood,
+    pokePet,
     testVoice,
     subscribeMouth,
     uploadWallpaper,

@@ -26,6 +26,7 @@ export class SpriteAvatarAdapter implements AvatarAdapter {
   private moodPulse = 0;
   private rafId: number | null = null;
   private startTime = performance.now();
+  private clickHandler: (() => void) | null = null;
 
   private transform: AvatarTransformConfig = {
     scale: 1,
@@ -49,6 +50,10 @@ export class SpriteAvatarAdapter implements AvatarAdapter {
     img.className = 'sprite-avatar-image';
     img.alt = 'Companion avatar';
     img.draggable = false;
+    img.addEventListener('click', () => {
+      this.moodPulse = 1;
+      this.clickHandler?.();
+    });
 
     wrapper.appendChild(aura);
     wrapper.appendChild(img);
@@ -86,6 +91,10 @@ export class SpriteAvatarAdapter implements AvatarAdapter {
   public setPointerTarget(nx: number, ny: number): void {
     this.pointerX = Math.max(-1, Math.min(1, nx));
     this.pointerY = Math.max(-1, Math.min(1, ny));
+  }
+
+  public setClickHandler(handler: (() => void) | null): void {
+    this.clickHandler = handler;
   }
 
   public dispose(): void {

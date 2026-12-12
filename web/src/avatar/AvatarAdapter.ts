@@ -15,5 +15,6 @@ export interface AvatarAdapter {
   setMood(mood: AvatarMood): void;
   setMouth(amount: number, vowel?: MouthVowel): void;
   setPointerTarget(nx: number, ny: number): void;
+  setClickHandler(handler: (() => void) | null): void;
   dispose(): void;
 }

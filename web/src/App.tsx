@@ -101,6 +101,7 @@ export function App() {
               phase={c.turnState.phase}
               activeTool={c.turnState.activeTool}
               subscribeMouth={c.subscribeMouth}
+              onPetClick={c.pokePet}
             />
           </div>
 

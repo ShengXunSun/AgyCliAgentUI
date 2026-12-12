@@ -10,6 +10,7 @@ export interface StageAvatarProps {
   readonly phase: TurnPhase;
   readonly activeTool: string | null;
   readonly subscribeMouth: (cb: (amount: number, vowel?: MouthVowel) => void) => () => void;
+  readonly onPetClick: () => void;
 }
 
 export function StageAvatar(props: StageAvatarProps) {
@@ -24,6 +25,7 @@ export function StageAvatar(props: StageAvatarProps) {
     adapter.setImageSource(props.avatarUrl);
     adapter.setTransform(props.transform);
     adapter.setMood(props.mood);
+    adapter.setClickHandler(props.onPetClick);
     adapterRef.current = adapter;
 
     const unsubMouth = props.subscribeMouth((amount, vowel) => {
@@ -56,6 +58,10 @@ export function StageAvatar(props: StageAvatarProps) {
   useEffect(() => {
     adapterRef.current?.setMood(props.mood);
   }, [props.mood]);
+
+  useEffect(() => {
+    adapterRef.current?.setClickHandler(props.onPetClick);
+  }, [props.onPetClick]);
 
   return (
     <div className="stage-avatar-container">
