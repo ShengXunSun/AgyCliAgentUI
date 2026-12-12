@@ -3,8 +3,10 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
-import { ClientCommandSchema, type ServerEvent } from '@astra/shared';
+import { ClientCommandSchema, type PlanQuota, type ServerEvent, type SessionSummary } from '@astra/shared';
 import { AcpClient } from '../acp/client.js';
+import { deleteAgyConversation, fetchAgyPlanQuota } from '../acp/quota.js';
+import { SessionTitleStore } from '../acp/sessionTitles.js';
 import { logEvent } from '../logger.js';
 import { LoopRunner } from '../scheduler/loopRunner.js';
 
@@ -92,6 +94,34 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
     onEvent: broadcast,
   });
 
+  const titleStore = new SessionTitleStore(options.dataDir);
+  await titleStore.load();
+
+  let cachedQuota: PlanQuota | null = null;
+  let quotaFetchInFlight: Promise<PlanQuota> | null = null;
+
+  const refreshQuota = async (): Promise<PlanQuota> => {
+    if (quotaFetchInFlight) return quotaFetchInFlight;
+    quotaFetchInFlight = fetchAgyPlanQuota(acp.getBinaryPath(), options.cwd)
+      .then((q) => {
+        cachedQuota = q;
+        broadcast({ kind: 'quota_updated', quota: q });
+        return q;
+      })
+      .finally(() => {
+        quotaFetchInFlight = null;
+      });
+    return quotaFetchInFlight;
+  };
+
+  const listTitledSessions = async (): Promise<SessionSummary[]> => {
+    const list = await acp.listSessions();
+    return list.map((s) => ({
+      ...s,
+      title: titleStore.get(s.sessionId) ?? s.title,
+    }));
+  };
+
   await loops.init();
 
   const emitReadyOrAuth = async (target?: WebSocket): Promise<void> => {
@@ -126,10 +156,13 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
       return;
     }
 
-    const sessions = await acp.listSessions();
-    const snapshot = acp.getReadySnapshot([...loops.getAll()]);
+    const sessions = await listTitledSessions();
+    const snapshot = acp.getReadySnapshot([...loops.getAll()], cachedQuota);
     send({ ...snapshot, sessions });
     send({ kind: 'status', state: 'ready', message: 'Connected to agy acp' });
+    if (!cachedQuota && !options.acpSpawner) {
+      void refreshQuota();
+    }
   };
 
   const acpStartPromise = acp
@@ -266,6 +299,14 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
         switch (cmd.kind) {
           case 'prompt':
             await acp.prompt(cmd.text);
+            broadcast({
+              kind: 'sessions_updated',
+              sessionId: acp.getActiveSessionId() ?? '',
+              sessions: await listTitledSessions(),
+            });
+            if (!options.acpSpawner) {
+              void refreshQuota();
+            }
             break;
           case 'cancel':
             await acp.cancel();
@@ -275,28 +316,75 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
             break;
           case 'set_model': {
             await acp.setModel(cmd.model);
-            const sList = await acp.listSessions();
-            broadcast({ ...acp.getReadySnapshot([...loops.getAll()]), sessions: sList });
+            const sList = await listTitledSessions();
+            broadcast({ ...acp.getReadySnapshot([...loops.getAll()], cachedQuota), sessions: sList });
             break;
           }
           case 'set_thought_level': {
             await acp.setThoughtLevel(cmd.thoughtLevel);
-            const sList = await acp.listSessions();
-            broadcast({ ...acp.getReadySnapshot([...loops.getAll()]), sessions: sList });
+            const sList = await listTitledSessions();
+            broadcast({ ...acp.getReadySnapshot([...loops.getAll()], cachedQuota), sessions: sList });
             break;
           }
           case 'session_new': {
             await acp.createNewSession();
-            const sList = await acp.listSessions();
-            broadcast({ ...acp.getReadySnapshot([...loops.getAll()]), sessions: sList });
+            const sList = await listTitledSessions();
+            broadcast({ ...acp.getReadySnapshot([...loops.getAll()], cachedQuota), sessions: sList });
             break;
           }
           case 'session_load': {
-            await acp.loadSession(cmd.sessionId);
-            const sList = await acp.listSessions();
-            broadcast({ ...acp.getReadySnapshot([...loops.getAll()]), sessions: sList });
+            const loaded = await acp.loadSession(cmd.sessionId);
+            const sList = await listTitledSessions();
+            const displayTitle = titleStore.get(cmd.sessionId) ?? loaded.title;
+            broadcast({ ...acp.getReadySnapshot([...loops.getAll()], cachedQuota), sessions: sList });
+            broadcast({
+              kind: 'session_history',
+              sessionId: cmd.sessionId,
+              title: displayTitle,
+              messages: [...loaded.messages],
+              contextUsage: loaded.contextUsage,
+            });
             break;
           }
+          case 'session_rename': {
+            await titleStore.set(cmd.sessionId, cmd.title);
+            const sList = await listTitledSessions();
+            broadcast({
+              kind: 'sessions_updated',
+              sessionId: acp.getActiveSessionId() ?? '',
+              sessions: sList,
+            });
+            break;
+          }
+          case 'session_delete': {
+            const isDeletingActive = acp.getActiveSessionId() === cmd.sessionId;
+            if (isDeletingActive) {
+              await acp.createNewSession();
+            }
+            await deleteAgyConversation(acp.getBinaryPath(), cmd.sessionId, options.cwd);
+            await titleStore.remove(cmd.sessionId);
+            const sList = await listTitledSessions();
+            if (isDeletingActive) {
+              broadcast({ ...acp.getReadySnapshot([...loops.getAll()], cachedQuota), sessions: sList });
+              broadcast({
+                kind: 'session_history',
+                sessionId: acp.getActiveSessionId() ?? '',
+                title: 'New conversation',
+                messages: [],
+                contextUsage: acp.getContextUsage(),
+              });
+            } else {
+              broadcast({
+                kind: 'sessions_updated',
+                sessionId: acp.getActiveSessionId() ?? '',
+                sessions: sList,
+              });
+            }
+            break;
+          }
+          case 'refresh_quota':
+            await refreshQuota();
+            break;
           case 'loop_create':
             await loops.create(cmd.job);
             break;

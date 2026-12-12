@@ -12,9 +12,12 @@ import { z } from 'zod';
 import {
   DualChannelStreamParser,
   type AuthMethod,
+  type ContextUsage,
+  type HistoryMessage,
   type ModelOption,
   type PermissionOption,
   type PermissionRequest,
+  type PlanQuota,
   type ServerEvent,
   type SessionSummary,
 } from '@astra/shared';
@@ -172,8 +175,27 @@ export class AcpClient {
   private authRequired = false;
   private authenticating = false;
   private missingBinary = false;
-  private usedTokens: number | undefined;
-  private contextSize: number | undefined;
+  private usedTokens = 0;
+  private contextSize = 1_048_576;
+  private contextUsage: ContextUsage = {
+    used: 0,
+    size: 1_048_576,
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedReadTokens: 0,
+    cachedWriteTokens: 0,
+    thoughtTokens: 0,
+    totalTokens: 0,
+    cacheHitRate: 0,
+    outputTokensPerSec: 0,
+    turnCount: 0,
+    sessionTotalTokens: 0,
+  };
+  private replayState: {
+    readonly sessionId: string;
+    title: string;
+    messages: HistoryMessage[];
+  } | null = null;
   private turnQueue: Promise<void> = Promise.resolve();
   private capturingBuffer: string[] | null = null;
   private stopping = false;
@@ -257,7 +279,7 @@ export class AcpClient {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
       },
-      clientInfo: { name: 'astra-companion', version: '0.1.3' },
+      clientInfo: { name: 'astra-companion', version: '0.1.4' },
     });
 
     this.parseInitializeCapabilities(initRaw);
@@ -378,6 +400,7 @@ export class AcpClient {
       throw new Error('ACP session/new returned no sessionId');
     }
     this.activeSessionId = sessionId;
+    this.resetContextUsage();
 
     const cfg = extractConfigOptions(rec?.configOptions);
     if (cfg.models.length > 0) this.models = cfg.models;
@@ -426,22 +449,61 @@ export class AcpClient {
             ? row.title
             : sid.slice(0, 8);
         const updatedAt = typeof row?.updatedAt === 'string' ? row.updatedAt : undefined;
-        out.push({ sessionId: sid, title, updatedAt });
+        const cwd = typeof row?.cwd === 'string' ? row.cwd : undefined;
+        out.push({ sessionId: sid, title, updatedAt, cwd });
       }
-      return out.slice(0, 30);
+      return out.slice(0, 50);
     } catch (err) {
       logEvent('warn', 'acp_list_sessions_failed', { error: String(err) });
       return [];
     }
   }
 
-  public async loadSession(sessionId: string): Promise<void> {
-    await this.rpc('session/load', {
-      sessionId,
-      cwd: this.options.cwd,
-      mcpServers: [],
-    });
-    this.activeSessionId = sessionId;
+  public async loadSession(sessionId: string): Promise<{
+    readonly title: string;
+    readonly messages: readonly HistoryMessage[];
+    readonly contextUsage: ContextUsage;
+  }> {
+    this.resetContextUsage();
+    this.replayState = { sessionId, title: sessionId.slice(0, 8), messages: [] };
+    try {
+      const raw = await this.rpc('session/load', {
+        sessionId,
+        cwd: this.options.cwd,
+        mcpServers: [],
+      });
+      this.activeSessionId = sessionId;
+      const rec = asRecord(raw);
+      const cfg = extractConfigOptions(rec?.configOptions);
+      if (cfg.models.length > 0) this.models = cfg.models;
+      if (cfg.currentModel) this.currentModel = cfg.currentModel;
+      if (cfg.thoughtLevels.length > 0) this.thoughtLevels = cfg.thoughtLevels;
+      if (cfg.currentThoughtLevel) this.currentThoughtLevel = cfg.currentThoughtLevel;
+
+      await new Promise((r) => setTimeout(r, 120));
+      const captured = this.replayState;
+      const messages = captured ? captured.messages : [];
+      const title = captured ? captured.title : sessionId.slice(0, 8);
+      return {
+        title,
+        messages,
+        contextUsage: { ...this.contextUsage },
+      };
+    } finally {
+      this.replayState = null;
+    }
+  }
+
+  public getActiveSessionId(): string | null {
+    return this.activeSessionId;
+  }
+
+  public getBinaryPath(): string {
+    return resolveAgyBinary(this.options.binaryPath);
+  }
+
+  public getContextUsage(): ContextUsage {
+    return { ...this.contextUsage };
   }
 
   public async setModel(model: string): Promise<void> {
@@ -464,10 +526,10 @@ export class AcpClient {
     this.currentThoughtLevel = thoughtLevel;
   }
 
-  public getReadySnapshot(loops: ServerEvent extends never ? never : unknown[]): Extract<
-    ServerEvent,
-    { kind: 'session_ready' }
-  > {
+  public getReadySnapshot(
+    loops: Extract<ServerEvent, { kind: 'session_ready' }>['loops'],
+    quota: PlanQuota | null = null,
+  ): Extract<ServerEvent, { kind: 'session_ready' }> {
     return {
       kind: 'session_ready',
       sessionId: this.activeSessionId ?? '',
@@ -477,9 +539,11 @@ export class AcpClient {
       currentThoughtLevel: this.currentThoughtLevel,
       thoughtLevels: this.thoughtLevels,
       sessions: [],
-      loops: loops as Extract<ServerEvent, { kind: 'session_ready' }>['loops'],
+      loops,
       capabilities: { ...this.capabilities },
       canLogout: this.canLogout,
+      contextUsage: { ...this.contextUsage },
+      quota,
     };
   }
 
@@ -655,6 +719,7 @@ export class AcpClient {
     const turnId = randomUUID();
     this.activeTurnId = turnId;
     this.parser.reset();
+    const startedAtMs = performance.now();
 
     try {
       const rawResult = await this.rpc(
@@ -665,6 +730,7 @@ export class AcpClient {
         },
         180_000,
       );
+      const durationSec = Math.max(0.05, (performance.now() - startedAtMs) / 1000);
 
       for (const tailSentence of this.parser.flush()) {
         this.options.onEvent({
@@ -676,6 +742,11 @@ export class AcpClient {
 
       const rec = asRecord(rawResult);
       const stopReason = typeof rec?.stopReason === 'string' ? rec.stopReason : 'end_turn';
+      this.applyTurnUsage(rec?.usage, durationSec);
+      this.options.onEvent({
+        kind: 'usage_updated',
+        contextUsage: { ...this.contextUsage },
+      });
       this.options.onEvent({
         kind: 'turn_complete',
         turnId,
@@ -825,8 +896,49 @@ export class AcpClient {
     }
 
     if (kind === 'usage_update') {
-      if (typeof update.used === 'number') this.usedTokens = update.used;
-      if (typeof update.size === 'number') this.contextSize = update.size;
+      if (typeof update.used === 'number') {
+        this.usedTokens = update.used;
+        this.contextUsage = { ...this.contextUsage, used: update.used };
+      }
+      if (typeof update.size === 'number' && update.size > 0) {
+        this.contextSize = update.size;
+        this.contextUsage = { ...this.contextUsage, size: update.size };
+      }
+      this.options.onEvent({
+        kind: 'usage_updated',
+        contextUsage: { ...this.contextUsage },
+      });
+      return;
+    }
+
+    if (this.replayState && sessionId === this.replayState.sessionId) {
+      if (kind === 'session_info_update' && typeof update.title === 'string' && update.title.trim()) {
+        this.replayState.title = update.title.trim();
+        return;
+      }
+      if (kind === 'user_message_chunk' || kind === 'agent_message_chunk') {
+        const content = asRecord(update.content);
+        if (content?.type === 'text' && typeof content.text === 'string') {
+          const role = kind === 'user_message_chunk' ? 'user' : 'assistant';
+          const cleaned =
+            role === 'assistant'
+              ? content.text.replace(/\[mood:[a-z]+\]\s*/gi, '')
+              : content.text;
+          const prev = this.replayState.messages[this.replayState.messages.length - 1];
+          if (prev && prev.role === role) {
+            this.replayState.messages[this.replayState.messages.length - 1] = {
+              ...prev,
+              text: prev.text + cleaned,
+            };
+          } else if (cleaned.length > 0) {
+            this.replayState.messages.push({
+              id: `hist-${this.replayState.messages.length}-${role}`,
+              role,
+              text: cleaned,
+            });
+          }
+        }
+      }
       return;
     }
 
@@ -915,6 +1027,59 @@ export class AcpClient {
   private writeRaw(payload: unknown): void {
     if (!this.proc) throw new Error('ACP process unavailable');
     this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+  }
+
+  private resetContextUsage(): void {
+    this.usedTokens = 0;
+    this.contextUsage = {
+      used: 0,
+      size: this.contextSize > 0 ? this.contextSize : 1_048_576,
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedReadTokens: 0,
+      cachedWriteTokens: 0,
+      thoughtTokens: 0,
+      totalTokens: 0,
+      cacheHitRate: 0,
+      outputTokensPerSec: 0,
+      turnCount: 0,
+      sessionTotalTokens: 0,
+    };
+  }
+
+  private applyTurnUsage(rawUsage: unknown, durationSec: number): void {
+    const u = asRecord(rawUsage);
+    if (!u) return;
+    const inputTokens = typeof u.inputTokens === 'number' ? u.inputTokens : 0;
+    const outputTokens = typeof u.outputTokens === 'number' ? u.outputTokens : 0;
+    const cachedReadTokens = typeof u.cachedReadTokens === 'number' ? u.cachedReadTokens : 0;
+    const cachedWriteTokens = typeof u.cachedWriteTokens === 'number' ? u.cachedWriteTokens : 0;
+    const thoughtTokens = typeof u.thoughtTokens === 'number' ? u.thoughtTokens : 0;
+    const totalTokens =
+      typeof u.totalTokens === 'number' ? u.totalTokens : inputTokens + outputTokens;
+
+    const cacheDenominator = inputTokens + cachedReadTokens;
+    const cacheHitRate =
+      cachedReadTokens > 0 && inputTokens > 0
+        ? Math.min(100, (cachedReadTokens / Math.max(inputTokens, cacheDenominator === 0 ? 1 : inputTokens)) * 100)
+        : 0;
+    const genTokens = outputTokens + thoughtTokens;
+    const outputTokensPerSec = genTokens > 0 ? Number((genTokens / durationSec).toFixed(1)) : 0;
+
+    this.contextUsage = {
+      used: this.usedTokens > 0 ? this.usedTokens : totalTokens,
+      size: this.contextSize > 0 ? this.contextSize : 1_048_576,
+      inputTokens,
+      outputTokens,
+      cachedReadTokens,
+      cachedWriteTokens,
+      thoughtTokens,
+      totalTokens,
+      cacheHitRate: Number(cacheHitRate.toFixed(1)),
+      outputTokensPerSec,
+      turnCount: this.contextUsage.turnCount + 1,
+      sessionTotalTokens: this.contextUsage.sessionTotalTokens + totalTokens,
+    };
   }
 
   private parseInitializeCapabilities(raw: unknown): void {

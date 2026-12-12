@@ -35,7 +35,7 @@ export function TweakPanel(props: TweakPanelProps) {
   const { settings } = props;
 
   return (
-    <aside className="side-drawer tweaks-drawer" aria-label="Tweak Studio">
+    <aside className="dock-card" aria-label="Tweak Studio">
       <div className="drawer-header">
         <h2>Tweak Studio</h2>
         <div className="drawer-header-actions">

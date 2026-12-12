@@ -5,11 +5,13 @@ import {
   reduceTurnState,
   type AvatarMood,
   type ClientCommand,
+  type ContextUsage,
   type LayoutPreset,
   type LoopCreateInput,
   type LoopJob,
   type ModelOption,
   type MouthVowel,
+  type PlanQuota,
   type SessionSummary,
   type TurnState,
 } from '@astra/shared';
@@ -100,6 +102,21 @@ function loadStoredSettings(): CompanionSettings {
   }
 }
 
+const EMPTY_CONTEXT_USAGE: ContextUsage = {
+  used: 0,
+  size: 1_048_576,
+  inputTokens: 0,
+  outputTokens: 0,
+  cachedReadTokens: 0,
+  cachedWriteTokens: 0,
+  thoughtTokens: 0,
+  totalTokens: 0,
+  cacheHitRate: 0,
+  outputTokensPerSec: 0,
+  turnCount: 0,
+  sessionTotalTokens: 0,
+};
+
 export interface CompanionController {
   readonly connected: boolean;
   readonly statusMessage: string;
@@ -116,6 +133,9 @@ export interface CompanionController {
     readonly schedule: boolean;
   };
   readonly canLogout: boolean;
+  readonly contextUsage: ContextUsage;
+  readonly quota: PlanQuota | null;
+  readonly refreshingQuota: boolean;
   readonly authPrompt: AuthPromptState | null;
   readonly setupPrompt: SetupPromptState | null;
   readonly turnState: TurnState;
@@ -134,6 +154,9 @@ export interface CompanionController {
   setThoughtLevel(level: string): void;
   startNewSession(): void;
   loadSession(sessionId: string): void;
+  renameSession(sessionId: string, title: string): void;
+  deleteSession(sessionId: string): void;
+  refreshQuota(): void;
   createLoop(input: LoopCreateInput): void;
   toggleLoop(id: string, enabled: boolean): void;
   runLoopNow(id: string): void;
@@ -166,6 +189,9 @@ export function useCompanion(): CompanionController {
     schedule: false,
   });
   const [canLogout, setCanLogout] = useState(false);
+  const [contextUsage, setContextUsage] = useState<ContextUsage>(EMPTY_CONTEXT_USAGE);
+  const [quota, setQuota] = useState<PlanQuota | null>(null);
+  const [refreshingQuota, setRefreshingQuota] = useState(false);
   const [authPrompt, setAuthPrompt] = useState<AuthPromptState | null>(null);
   const [setupPrompt, setSetupPrompt] = useState<SetupPromptState | null>(null);
   const [turnState, setTurnState] = useState<TurnState>(INITIAL_TURN_STATE);
@@ -301,9 +327,40 @@ export function useCompanion(): CompanionController {
             setLoops(event.loops);
             setCapabilities(event.capabilities);
             setCanLogout(event.canLogout);
+            setContextUsage(event.contextUsage);
+            if (event.quota) setQuota(event.quota);
             setAuthPrompt(null);
             setSetupPrompt(null);
             setStatusMessage('Ready');
+            break;
+
+          case 'session_history':
+            setSessionId(event.sessionId);
+            setMessages(
+              event.messages.map((m) => ({
+                id: m.id,
+                role: m.role,
+                text: m.text,
+                timestamp: new Date().toISOString(),
+              })),
+            );
+            setContextUsage(event.contextUsage);
+            setSubtitle('');
+            setTurnState(INITIAL_TURN_STATE);
+            break;
+
+          case 'sessions_updated':
+            if (event.sessionId) setSessionId(event.sessionId);
+            setSessions(event.sessions);
+            break;
+
+          case 'usage_updated':
+            setContextUsage(event.contextUsage);
+            break;
+
+          case 'quota_updated':
+            setQuota(event.quota);
+            setRefreshingQuota(false);
             break;
 
           case 'auth_required':
@@ -510,13 +567,31 @@ export function useCompanion(): CompanionController {
   const loadSession = useCallback(
     (sid: string) => {
       voiceRef.current?.interrupt();
-      setMessages([]);
       setSubtitle('');
       setTurnState(INITIAL_TURN_STATE);
       sendCommand({ kind: 'session_load', sessionId: sid });
     },
     [sendCommand],
   );
+
+  const renameSession = useCallback(
+    (sid: string, title: string) => {
+      sendCommand({ kind: 'session_rename', sessionId: sid, title });
+    },
+    [sendCommand],
+  );
+
+  const deleteSession = useCallback(
+    (sid: string) => {
+      sendCommand({ kind: 'session_delete', sessionId: sid });
+    },
+    [sendCommand],
+  );
+
+  const refreshQuota = useCallback(() => {
+    setRefreshingQuota(true);
+    sendCommand({ kind: 'refresh_quota' });
+  }, [sendCommand]);
 
   const createLoop = useCallback(
     (job: LoopCreateInput) => sendCommand({ kind: 'loop_create', job }),
@@ -621,6 +696,9 @@ export function useCompanion(): CompanionController {
     sessions,
     capabilities,
     canLogout,
+    contextUsage,
+    quota,
+    refreshingQuota,
     authPrompt,
     setupPrompt,
     turnState,
@@ -639,6 +717,9 @@ export function useCompanion(): CompanionController {
     setThoughtLevel,
     startNewSession,
     loadSession,
+    renameSession,
+    deleteSession,
+    refreshQuota,
     createLoop,
     toggleLoop,
     runLoopNow,

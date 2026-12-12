@@ -40,8 +40,57 @@ export const SessionSummarySchema = z.object({
   sessionId: z.string(),
   title: z.string(),
   updatedAt: z.string().optional(),
+  cwd: z.string().optional(),
 });
 export type SessionSummary = z.infer<typeof SessionSummarySchema>;
+
+export const HistoryMessageSchema = z.object({
+  id: z.string(),
+  role: z.enum(['user', 'assistant']),
+  text: z.string(),
+});
+export type HistoryMessage = z.infer<typeof HistoryMessageSchema>;
+
+export const ContextUsageSchema = z.object({
+  used: z.number(),
+  size: z.number(),
+  inputTokens: z.number(),
+  outputTokens: z.number(),
+  cachedReadTokens: z.number(),
+  cachedWriteTokens: z.number(),
+  thoughtTokens: z.number(),
+  totalTokens: z.number(),
+  cacheHitRate: z.number(),
+  outputTokensPerSec: z.number(),
+  turnCount: z.number(),
+  sessionTotalTokens: z.number(),
+});
+export type ContextUsage = z.infer<typeof ContextUsageSchema>;
+
+export const QuotaBucketSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  window: z.string(),
+  remainingFraction: z.number(),
+  resetTime: z.string(),
+  description: z.string().optional(),
+});
+export type QuotaBucket = z.infer<typeof QuotaBucketSchema>;
+
+export const QuotaGroupSchema = z.object({
+  name: z.string(),
+  description: z.string().optional(),
+  buckets: z.array(QuotaBucketSchema),
+});
+export type QuotaGroup = z.infer<typeof QuotaGroupSchema>;
+
+export const PlanQuotaSchema = z.object({
+  available: z.boolean(),
+  fetchedAt: z.string(),
+  note: z.string().optional(),
+  groups: z.array(QuotaGroupSchema),
+});
+export type PlanQuota = z.infer<typeof PlanQuotaSchema>;
 
 export const PermissionOptionSchema = z.object({
   optionId: z.string(),
@@ -110,6 +159,18 @@ export const ClientCommandSchema = z.discriminatedUnion('kind', [
     sessionId: z.string().min(1),
   }),
   z.object({
+    kind: z.literal('session_rename'),
+    sessionId: z.string().min(1),
+    title: z.string().trim().min(1).max(100),
+  }),
+  z.object({
+    kind: z.literal('session_delete'),
+    sessionId: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal('refresh_quota'),
+  }),
+  z.object({
     kind: z.literal('loop_create'),
     job: LoopCreateInputSchema,
   }),
@@ -157,6 +218,28 @@ export const ServerEventSchema = z.discriminatedUnion('kind', [
       schedule: z.boolean(),
     }),
     canLogout: z.boolean(),
+    contextUsage: ContextUsageSchema,
+    quota: PlanQuotaSchema.nullable(),
+  }),
+  z.object({
+    kind: z.literal('session_history'),
+    sessionId: z.string(),
+    title: z.string(),
+    messages: z.array(HistoryMessageSchema),
+    contextUsage: ContextUsageSchema,
+  }),
+  z.object({
+    kind: z.literal('sessions_updated'),
+    sessionId: z.string(),
+    sessions: z.array(SessionSummarySchema),
+  }),
+  z.object({
+    kind: z.literal('usage_updated'),
+    contextUsage: ContextUsageSchema,
+  }),
+  z.object({
+    kind: z.literal('quota_updated'),
+    quota: PlanQuotaSchema,
   }),
   z.object({
     kind: z.literal('auth_required'),

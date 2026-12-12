@@ -2,22 +2,34 @@ import { useState } from 'react';
 import { AuthGate } from './components/AuthGate.js';
 import { BackgroundLayer } from './components/BackgroundLayer.js';
 import { ChatTranscript, ComposerBar } from './components/ChatPanel.js';
+import { ControlStrip } from './components/ControlStrip.js';
+import { ConversationsPanel } from './components/ConversationsPanel.js';
 import { LoopsPanel } from './components/LoopsPanel.js';
 import { PermissionCard } from './components/PermissionCard.js';
 import { StageAvatar } from './components/StageAvatar.js';
-import { TitleBar } from './components/TitleBar.js';
+import { TitleBar, type DockTab } from './components/TitleBar.js';
 import { TweakPanel } from './components/TweakPanel.js';
+import { UsagePanel } from './components/UsagePanel.js';
 import { useCompanion } from './hooks/useCompanion.js';
 
 export function App() {
   const c = useCompanion();
-  const [chatDrawerOpen, setChatDrawerOpen] = useState(false);
-  const [loopsOpen, setLoopsOpen] = useState(false);
-  const [tweaksOpen, setTweaksOpen] = useState(false);
+  const [activeDock, setActiveDock] = useState<DockTab | null>(null);
   const [dragOver, setDragOver] = useState(false);
 
-  const showTranscriptInline = c.settings.layout === 'split' || c.settings.layout === 'compact';
-  const transcriptVisible = showTranscriptInline || chatDrawerOpen;
+  const effectiveDock: DockTab | null =
+    activeDock ?? (c.settings.layout === 'split' || c.settings.layout === 'compact' ? 'transcript' : null);
+
+  const toggleDock = (tab: DockTab) => {
+    if (effectiveDock === tab) {
+      setActiveDock(null);
+      if (tab === 'transcript' && c.settings.layout !== 'stage') {
+        c.updateSettings({ layout: 'stage' });
+      }
+      return;
+    }
+    setActiveDock(tab);
+  };
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -43,35 +55,18 @@ export function App() {
       <TitleBar
         connected={c.connected}
         tierName={c.tierName}
-        currentModel={c.currentModel}
         phase={c.turnState.phase}
         capabilities={c.capabilities}
         muted={c.settings.voice.muted}
-        chatOpen={transcriptVisible}
-        loopsOpen={loopsOpen}
-        tweaksOpen={tweaksOpen}
+        activeDock={effectiveDock}
+        chatCount={c.sessions.length}
         loopCount={c.loops.length}
         onToggleMute={() =>
           c.updateSettings({
             voice: { ...c.settings.voice, muted: !c.settings.voice.muted },
           })
         }
-        onToggleChat={() => {
-          if (showTranscriptInline) {
-            c.updateSettings({ layout: 'stage' });
-            setChatDrawerOpen(false);
-          } else {
-            setChatDrawerOpen((v) => !v);
-          }
-        }}
-        onToggleLoops={() => {
-          setLoopsOpen((v) => !v);
-          setTweaksOpen(false);
-        }}
-        onToggleTweaks={() => {
-          setTweaksOpen((v) => !v);
-          setLoopsOpen(false);
-        }}
+        onToggleDock={toggleDock}
       />
 
       {dragOver && (
@@ -96,107 +91,167 @@ export function App() {
         </div>
       )}
 
-      <main className="workspace-main">
+      <main className={`workspace-main ${effectiveDock ? 'dock-open' : ''}`}>
         <section className="stage-column">
-          <StageAvatar
-            avatarUrl={c.settings.avatarUrl}
-            transform={c.settings.avatarTransform}
-            mood={c.turnState.mood}
-            phase={c.turnState.phase}
-            activeTool={c.turnState.activeTool}
-            subscribeMouth={c.subscribeMouth}
-          />
-
-          {c.settings.showSubtitles && c.subtitle && c.settings.layout === 'stage' && (
-            <div
-              className="subtitle-pill"
-              style={{
-                backgroundColor: `rgba(11, 14, 30, ${Math.min(0.9, c.settings.glassOpacity + 0.1).toFixed(2)})`,
-              }}
-            >
-              {c.subtitle}
-            </div>
-          )}
-
-          {c.turnState.pendingPermission && (
-            <PermissionCard
-              request={c.turnState.pendingPermission}
-              onSelect={(optionId) =>
-                c.answerPermission(c.turnState.pendingPermission!.requestId, optionId)
-              }
+          <div className="stage-avatar-zone">
+            <StageAvatar
+              avatarUrl={c.settings.avatarUrl}
+              transform={c.settings.avatarTransform}
+              mood={c.turnState.mood}
+              phase={c.turnState.phase}
+              activeTool={c.turnState.activeTool}
+              subscribeMouth={c.subscribeMouth}
             />
-          )}
+          </div>
 
-          {c.settings.layout === 'stage' && (
-            <div className="stage-composer-wrap">
-              <ComposerBar
-                phase={c.turnState.phase}
-                glassOpacity={c.settings.glassOpacity}
-                onSend={c.sendPrompt}
-                onStop={c.bargeInStop}
+          <div className="stage-bottom-dock">
+            {c.settings.showSubtitles && c.subtitle && (
+              <div
+                className="subtitle-pill"
+                style={{
+                  backgroundColor: `rgba(11, 14, 30, ${Math.min(0.9, c.settings.glassOpacity + 0.1).toFixed(2)})`,
+                }}
+              >
+                {c.subtitle}
+              </div>
+            )}
+
+            {c.turnState.pendingPermission && (
+              <PermissionCard
+                request={c.turnState.pendingPermission}
+                onSelect={(optionId) =>
+                  c.answerPermission(c.turnState.pendingPermission!.requestId, optionId)
+                }
               />
-            </div>
-          )}
+            )}
+
+            <ControlStrip
+              currentModel={c.currentModel}
+              models={c.models}
+              currentThoughtLevel={c.currentThoughtLevel}
+              thoughtLevels={c.thoughtLevels}
+              contextUsage={c.contextUsage}
+              quota={c.quota}
+              glassOpacity={c.settings.glassOpacity}
+              usageOpen={effectiveDock === 'usage'}
+              onSetModel={c.setModel}
+              onSetThoughtLevel={c.setThoughtLevel}
+              onOpenUsage={() => toggleDock('usage')}
+            />
+
+            <ComposerBar
+              phase={c.turnState.phase}
+              glassOpacity={c.settings.glassOpacity}
+              onSend={c.sendPrompt}
+              onStop={c.bargeInStop}
+            />
+          </div>
         </section>
 
-        {transcriptVisible && (
-          <section
-            className={`chat-column ${showTranscriptInline ? 'inline' : 'floating-drawer'}`}
-          >
-            <ChatTranscript
-              messages={c.messages}
-              glassOpacity={c.settings.glassOpacity}
-            />
-            {showTranscriptInline && (
-              <ComposerBar
-                phase={c.turnState.phase}
-                glassOpacity={c.settings.glassOpacity}
-                onSend={c.sendPrompt}
-                onStop={c.bargeInStop}
+        {effectiveDock && (
+          <section className="dock-column">
+            {effectiveDock === 'transcript' && (
+              <aside className="dock-card" aria-label="Transcript">
+                <div className="drawer-header">
+                  <h2>Transcript</h2>
+                  <div className="drawer-header-actions">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => setActiveDock('chats')}
+                    >
+                      All Chats
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => toggleDock('transcript')}
+                    >
+                      Close
+                    </button>
+                  </div>
+                </div>
+                <ChatTranscript
+                  messages={c.messages}
+                  glassOpacity={c.settings.glassOpacity}
+                />
+              </aside>
+            )}
+
+            {effectiveDock === 'chats' && (
+              <ConversationsPanel
+                sessions={c.sessions}
+                activeSessionId={c.sessionId}
+                onNewSession={() => {
+                  c.startNewSession();
+                  setActiveDock('transcript');
+                }}
+                onLoadSession={(sid) => {
+                  c.loadSession(sid);
+                  setActiveDock('transcript');
+                }}
+                onRenameSession={c.renameSession}
+                onDeleteSession={c.deleteSession}
+                onClose={() => setActiveDock(null)}
+              />
+            )}
+
+            {effectiveDock === 'usage' && (
+              <UsagePanel
+                tierName={c.tierName}
+                currentModel={c.currentModel}
+                contextUsage={c.contextUsage}
+                quota={c.quota}
+                refreshingQuota={c.refreshingQuota}
+                onRefreshQuota={c.refreshQuota}
+                onClose={() => setActiveDock(null)}
+              />
+            )}
+
+            {effectiveDock === 'loops' && (
+              <LoopsPanel
+                loops={c.loops}
+                onCreate={c.createLoop}
+                onToggle={c.toggleLoop}
+                onRunNow={c.runLoopNow}
+                onDelete={c.deleteLoop}
+                onClose={() => setActiveDock(null)}
+              />
+            )}
+
+            {effectiveDock === 'tweaks' && (
+              <TweakPanel
+                settings={c.settings}
+                currentModel={c.currentModel}
+                models={c.models}
+                currentThoughtLevel={c.currentThoughtLevel}
+                thoughtLevels={c.thoughtLevels}
+                sessions={c.sessions}
+                sessionId={c.sessionId}
+                canLogout={c.canLogout}
+                onUpdate={c.updateSettings}
+                onReset={c.resetSettings}
+                onUploadWallpaper={c.uploadWallpaper}
+                onUploadAvatar={c.uploadAvatar}
+                onPreviewMood={c.previewMood}
+                onTestVoice={c.testVoice}
+                onSetModel={c.setModel}
+                onSetThoughtLevel={c.setThoughtLevel}
+                onNewSession={c.startNewSession}
+                onLoadSession={(sid) => {
+                  c.loadSession(sid);
+                  setActiveDock('transcript');
+                }}
+                onLogout={() => {
+                  setActiveDock(null);
+                  c.logout();
+                }}
+                onClose={() => setActiveDock(null)}
               />
             )}
           </section>
         )}
       </main>
-
-      {tweaksOpen && (
-        <TweakPanel
-          settings={c.settings}
-          currentModel={c.currentModel}
-          models={c.models}
-          currentThoughtLevel={c.currentThoughtLevel}
-          thoughtLevels={c.thoughtLevels}
-          sessions={c.sessions}
-          sessionId={c.sessionId}
-          canLogout={c.canLogout}
-          onUpdate={c.updateSettings}
-          onReset={c.resetSettings}
-          onUploadWallpaper={c.uploadWallpaper}
-          onUploadAvatar={c.uploadAvatar}
-          onPreviewMood={c.previewMood}
-          onTestVoice={c.testVoice}
-          onSetModel={c.setModel}
-          onSetThoughtLevel={c.setThoughtLevel}
-          onNewSession={c.startNewSession}
-          onLoadSession={c.loadSession}
-          onLogout={() => {
-            setTweaksOpen(false);
-            c.logout();
-          }}
-          onClose={() => setTweaksOpen(false)}
-        />
-      )}
-
-      {loopsOpen && (
-        <LoopsPanel
-          loops={c.loops}
-          onCreate={c.createLoop}
-          onToggle={c.toggleLoop}
-          onRunNow={c.runLoopNow}
-          onDelete={c.deleteLoop}
-          onClose={() => setLoopsOpen(false)}
-        />
-      )}
 
       <AuthGate
         authPrompt={c.authPrompt}

@@ -61,7 +61,7 @@ export function LoopsPanel(props: LoopsPanelProps) {
   };
 
   return (
-    <aside className="side-drawer loops-drawer" aria-label="Loop Tasks">
+    <aside className="dock-card" aria-label="Loop Tasks">
       <div className="drawer-header">
         <h2>Loop Tasks</h2>
         <button type="button" className="btn-ghost" onClick={props.onClose}>

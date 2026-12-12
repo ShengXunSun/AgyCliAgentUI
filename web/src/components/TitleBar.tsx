@@ -12,10 +12,11 @@ declare global {
   }
 }
 
+export type DockTab = 'chats' | 'transcript' | 'usage' | 'loops' | 'tweaks';
+
 export interface TitleBarProps {
   readonly connected: boolean;
   readonly tierName: string;
-  readonly currentModel: string;
   readonly phase: TurnPhase;
   readonly capabilities: {
     readonly gcalendar: boolean;
@@ -23,14 +24,11 @@ export interface TitleBarProps {
     readonly schedule: boolean;
   };
   readonly muted: boolean;
-  readonly chatOpen: boolean;
-  readonly loopsOpen: boolean;
-  readonly tweaksOpen: boolean;
+  readonly activeDock: DockTab | null;
+  readonly chatCount: number;
   readonly loopCount: number;
   onToggleMute(): void;
-  onToggleChat(): void;
-  onToggleLoops(): void;
-  onToggleTweaks(): void;
+  onToggleDock(tab: DockTab): void;
 }
 
 const PHASE_LABEL: Record<TurnPhase, string> = {
@@ -49,7 +47,6 @@ export function TitleBar(props: TitleBarProps) {
         <span className={`status-dot ${props.connected ? 'online' : 'offline'}`} />
         <span className="brand-name">Astra Companion</span>
         <span className="pill subtle">{props.tierName}</span>
-        <span className="pill model-pill">{props.currentModel}</span>
         <span className={`pill phase-pill phase-${props.phase}`}>
           {PHASE_LABEL[props.phase]}
         </span>
@@ -64,26 +61,40 @@ export function TitleBar(props: TitleBarProps) {
           onClick={props.onToggleMute}
           title="Mute or unmute bibibobo audio"
         >
-          {props.muted ? 'Muted' : 'Audio On'}
+          {props.muted ? 'Muted' : 'Audio'}
         </button>
         <button
           type="button"
-          className={`tb-btn ${props.chatOpen ? 'active' : ''}`}
-          onClick={props.onToggleChat}
+          className={`tb-btn ${props.activeDock === 'chats' ? 'active' : ''}`}
+          onClick={() => props.onToggleDock('chats')}
+        >
+          Chats ({props.chatCount})
+        </button>
+        <button
+          type="button"
+          className={`tb-btn ${props.activeDock === 'transcript' ? 'active' : ''}`}
+          onClick={() => props.onToggleDock('transcript')}
         >
           Transcript
         </button>
         <button
           type="button"
-          className={`tb-btn ${props.loopsOpen ? 'active' : ''}`}
-          onClick={props.onToggleLoops}
+          className={`tb-btn ${props.activeDock === 'usage' ? 'active' : ''}`}
+          onClick={() => props.onToggleDock('usage')}
+        >
+          Usage
+        </button>
+        <button
+          type="button"
+          className={`tb-btn ${props.activeDock === 'loops' ? 'active' : ''}`}
+          onClick={() => props.onToggleDock('loops')}
         >
           Loops ({props.loopCount})
         </button>
         <button
           type="button"
-          className={`tb-btn ${props.tweaksOpen ? 'active' : ''}`}
-          onClick={props.onToggleTweaks}
+          className={`tb-btn ${props.activeDock === 'tweaks' ? 'active' : ''}`}
+          onClick={() => props.onToggleDock('tweaks')}
         >
           Tweaks
         </button>
