@@ -1,0 +1,599 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  INITIAL_TURN_STATE,
+  ServerEventSchema,
+  reduceTurnState,
+  type AvatarMood,
+  type ClientCommand,
+  type LayoutPreset,
+  type LoopCreateInput,
+  type LoopJob,
+  type ModelOption,
+  type MouthVowel,
+  type SessionSummary,
+  type TurnState,
+} from '@astra/shared';
+import { BibiboboVoiceOutput } from '../audio/BibiboboVoiceOutput.js';
+import type { VoiceSettings } from '../audio/VoiceOutput.js';
+import type { AvatarTransformConfig } from '../avatar/AvatarAdapter.js';
+
+export interface ChatMessage {
+  readonly id: string;
+  readonly role: 'user' | 'assistant' | 'loop';
+  readonly text: string;
+  readonly timestamp: string;
+  readonly label?: string;
+}
+
+export interface WallpaperSettings {
+  readonly imageUrl: string | null;
+  readonly blurPx: number;
+  readonly dimOpacity: number;
+  readonly fit: 'cover' | 'contain';
+}
+
+export interface CompanionSettings {
+  readonly layout: LayoutPreset;
+  readonly showSubtitles: boolean;
+  readonly glassOpacity: number;
+  readonly wallpaper: WallpaperSettings;
+  readonly avatarUrl: string;
+  readonly avatarTransform: AvatarTransformConfig;
+  readonly voice: VoiceSettings;
+}
+
+export interface LoopToast {
+  readonly id: string;
+  readonly jobName: string;
+  readonly summary: string;
+  readonly ranAt: string;
+}
+
+const STORAGE_KEY = 'astra-companion-settings-v1';
+
+export const DEFAULT_SETTINGS: CompanionSettings = {
+  layout: 'stage',
+  showSubtitles: true,
+  glassOpacity: 0.68,
+  wallpaper: {
+    imageUrl: null,
+    blurPx: 4,
+    dimOpacity: 0.28,
+    fit: 'cover',
+  },
+  avatarUrl: '/assets/avatar-default.png',
+  avatarTransform: {
+    scale: 1,
+    offsetX: 0,
+    offsetY: 16,
+    bounceIntensity: 1,
+    auraIntensity: 0.85,
+  },
+  voice: {
+    preset: 'astra',
+    pitchShift: 0,
+    step: 0.125,
+    volume: 0.85,
+    muted: false,
+    splitEnglishSyllables: true,
+  },
+};
+
+function loadStoredSettings(): CompanionSettings {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<CompanionSettings>;
+    return {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      wallpaper: { ...DEFAULT_SETTINGS.wallpaper, ...(parsed.wallpaper ?? {}) },
+      avatarTransform: {
+        ...DEFAULT_SETTINGS.avatarTransform,
+        ...(parsed.avatarTransform ?? {}),
+      },
+      voice: { ...DEFAULT_SETTINGS.voice, ...(parsed.voice ?? {}) },
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+export interface CompanionController {
+  readonly connected: boolean;
+  readonly statusMessage: string;
+  readonly tierName: string;
+  readonly sessionId: string;
+  readonly currentModel: string;
+  readonly models: readonly ModelOption[];
+  readonly currentThoughtLevel: string;
+  readonly thoughtLevels: readonly ModelOption[];
+  readonly sessions: readonly SessionSummary[];
+  readonly capabilities: {
+    readonly gcalendar: boolean;
+    readonly gdrive: boolean;
+    readonly schedule: boolean;
+  };
+  readonly turnState: TurnState;
+  readonly messages: readonly ChatMessage[];
+  readonly subtitle: string;
+  readonly loops: readonly LoopJob[];
+  readonly loopToasts: readonly LoopToast[];
+  readonly settings: CompanionSettings;
+  readonly errorBanner: string | null;
+  updateSettings(patch: Partial<CompanionSettings>): void;
+  resetSettings(): void;
+  sendPrompt(text: string): void;
+  bargeInStop(): void;
+  answerPermission(requestId: string, optionId: string): void;
+  setModel(model: string): void;
+  setThoughtLevel(level: string): void;
+  startNewSession(): void;
+  loadSession(sessionId: string): void;
+  createLoop(input: LoopCreateInput): void;
+  toggleLoop(id: string, enabled: boolean): void;
+  runLoopNow(id: string): void;
+  deleteLoop(id: string): void;
+  dismissToast(id: string): void;
+  previewMood(mood: AvatarMood): void;
+  testVoice(sampleText: string): void;
+  subscribeMouth(cb: (amount: number, vowel?: MouthVowel) => void): () => void;
+  uploadWallpaper(file: File): Promise<void>;
+  uploadAvatar(file: File): Promise<void>;
+}
+
+export function useCompanion(): CompanionController {
+  const [settings, setSettings] = useState<CompanionSettings>(() => loadStoredSettings());
+  const [connected, setConnected] = useState(false);
+  const [statusMessage, setStatusMessage] = useState('Connecting to agy acp...');
+  const [tierName, setTierName] = useState('Antigravity');
+  const [sessionId, setSessionId] = useState('');
+  const [currentModel, setCurrentModel] = useState('gemini-4-hydrogen');
+  const [models, setModels] = useState<ModelOption[]>([]);
+  const [currentThoughtLevel, setCurrentThoughtLevel] = useState('low');
+  const [thoughtLevels, setThoughtLevels] = useState<ModelOption[]>([]);
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [capabilities, setCapabilities] = useState({
+    gcalendar: false,
+    gdrive: false,
+    schedule: false,
+  });
+  const [turnState, setTurnState] = useState<TurnState>(INITIAL_TURN_STATE);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [subtitle, setSubtitle] = useState('');
+  const [loops, setLoops] = useState<LoopJob[]>([]);
+  const [loopToasts, setLoopToasts] = useState<LoopToast[]>([]);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const voiceRef = useRef<BibiboboVoiceOutput | null>(null);
+  const turnStateRef = useRef<TurnState>(INITIAL_TURN_STATE);
+  const deferredToastsRef = useRef<Array<LoopToast & { announceAudio: boolean }>>([]);
+
+  turnStateRef.current = turnState;
+
+  if (!voiceRef.current) {
+    voiceRef.current = new BibiboboVoiceOutput(settings.voice);
+  }
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+    } catch {
+      // Ignore storage quota errors
+    }
+    voiceRef.current?.updateSettings(settings.voice);
+  }, [settings]);
+
+  const flushDeferredToasts = useCallback(() => {
+    const queued = deferredToastsRef.current;
+    if (queued.length === 0) return;
+    deferredToastsRef.current = [];
+    for (const item of queued) {
+      setLoopToasts((prev) => [item, ...prev].slice(0, 4));
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: item.id,
+          role: 'loop',
+          label: item.jobName,
+          text: item.summary,
+          timestamp: item.ranAt,
+        },
+      ]);
+      if (item.announceAudio) {
+        setSubtitle(`${item.jobName}: ${item.summary.slice(0, 140)}`);
+        voiceRef.current?.enqueue(`${item.jobName}! ${item.summary.slice(0, 120)}`);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const voice = voiceRef.current;
+    if (!voice) return;
+    const unsubStart = voice.onStart(() => {
+      setTurnState((prev) => reduceTurnState(prev, { kind: 'speech_started' }));
+    });
+    const unsubIdle = voice.onIdle(() => {
+      setTurnState((prev) => {
+        const next = reduceTurnState(prev, { kind: 'speech_drained' });
+        if (next.phase === 'idle') {
+          setTimeout(() => flushDeferredToasts(), 80);
+        }
+        return next;
+      });
+    });
+    return () => {
+      unsubStart();
+      unsubIdle();
+    };
+  }, [flushDeferredToasts]);
+
+  useEffect(() => {
+    return () => {
+      voiceRef.current?.dispose();
+    };
+  }, []);
+
+  const sendCommand = useCallback((cmd: ClientCommand) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      setErrorBanner('Not connected to local bridge.');
+      return;
+    }
+    ws.send(JSON.stringify(cmd));
+  }, []);
+
+  useEffect(() => {
+    let closed = false;
+    let reconnectTimer: number | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${proto}//${window.location.host}/ws`;
+      const ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        setConnected(true);
+        setErrorBanner(null);
+      };
+
+      ws.onclose = () => {
+        setConnected(false);
+        setStatusMessage('Reconnecting to local bridge...');
+        if (!closed) {
+          reconnectTimer = window.setTimeout(connect, 1800);
+        }
+      };
+
+      ws.onmessage = (ev) => {
+        let json: unknown;
+        try {
+          json = JSON.parse(String(ev.data));
+        } catch {
+          return;
+        }
+        const parsed = ServerEventSchema.safeParse(json);
+        if (!parsed.success) return;
+        const event = parsed.data;
+
+        switch (event.kind) {
+          case 'session_ready':
+            setSessionId(event.sessionId);
+            setTierName(event.tierName);
+            setCurrentModel(event.currentModel);
+            setModels(event.models);
+            setCurrentThoughtLevel(event.currentThoughtLevel);
+            setThoughtLevels(event.thoughtLevels);
+            setSessions(event.sessions);
+            setLoops(event.loops);
+            setCapabilities(event.capabilities);
+            setStatusMessage('Ready');
+            break;
+
+          case 'status':
+            setStatusMessage(event.message);
+            break;
+
+          case 'text_delta':
+            setMessages((prev) => {
+              const idx = prev.findIndex((m) => m.id === event.turnId);
+              if (idx === -1) {
+                return [
+                  ...prev,
+                  {
+                    id: event.turnId,
+                    role: 'assistant',
+                    text: event.text,
+                    timestamp: new Date().toISOString(),
+                  },
+                ];
+              }
+              const next = [...prev];
+              const existing = next[idx];
+              if (existing) {
+                next[idx] = { ...existing, text: existing.text + event.text };
+              }
+              return next;
+            });
+            break;
+
+          case 'speakable_sentence':
+            setSubtitle(event.sentence);
+            voiceRef.current?.enqueue(event.sentence);
+            break;
+
+          case 'thought_delta':
+            break;
+
+          case 'tool_update':
+            setTurnState((prev) =>
+              reduceTurnState(prev, { kind: 'tool_started', toolName: event.toolName }),
+            );
+            break;
+
+          case 'mood_change':
+            setTurnState((prev) =>
+              reduceTurnState(prev, { kind: 'mood_updated', mood: event.mood }),
+            );
+            break;
+
+          case 'permission_request':
+            setTurnState((prev) =>
+              reduceTurnState(prev, { kind: 'permission_requested', request: event.request }),
+            );
+            break;
+
+          case 'turn_complete': {
+            const busy = voiceRef.current?.isBusy() ?? false;
+            setTurnState((prev) =>
+              reduceTurnState(prev, { kind: 'turn_finished', hasPendingAudio: busy }),
+            );
+            if (!busy) {
+              setTimeout(() => flushDeferredToasts(), 80);
+            }
+            break;
+          }
+
+          case 'loops_updated':
+            setLoops(event.loops);
+            break;
+
+          case 'loop_fired': {
+            const toast: LoopToast & { announceAudio: boolean } = {
+              id: `${event.jobId}-${event.ranAt}`,
+              jobName: event.jobName,
+              summary: event.summary,
+              ranAt: event.ranAt,
+              announceAudio: event.announceAudio,
+            };
+            if (turnStateRef.current.phase !== 'idle') {
+              deferredToastsRef.current.push(toast);
+            } else {
+              deferredToastsRef.current.push(toast);
+              flushDeferredToasts();
+            }
+            break;
+          }
+
+          case 'error':
+            setErrorBanner(event.message);
+            break;
+
+          default: {
+            const _exhaustive: never = event;
+            return _exhaustive;
+          }
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+      wsRef.current?.close();
+    };
+  }, [flushDeferredToasts]);
+
+  const updateSettings = useCallback((patch: Partial<CompanionSettings>) => {
+    setSettings((prev) => ({
+      ...prev,
+      ...patch,
+      wallpaper: patch.wallpaper ? { ...prev.wallpaper, ...patch.wallpaper } : prev.wallpaper,
+      avatarTransform: patch.avatarTransform
+        ? { ...prev.avatarTransform, ...patch.avatarTransform }
+        : prev.avatarTransform,
+      voice: patch.voice ? { ...prev.voice, ...patch.voice } : prev.voice,
+    }));
+  }, []);
+
+  const resetSettings = useCallback(() => {
+    setSettings(DEFAULT_SETTINGS);
+  }, []);
+
+  const bargeInStop = useCallback(() => {
+    voiceRef.current?.interrupt();
+    setTurnState((prev) => reduceTurnState(prev, { kind: 'barge_in_stop' }));
+    sendCommand({ kind: 'cancel' });
+  }, [sendCommand]);
+
+  const sendPrompt = useCallback(
+    (rawText: string) => {
+      const text = rawText.trim();
+      if (text.length === 0) return;
+
+      if (turnStateRef.current.phase !== 'idle') {
+        voiceRef.current?.interrupt();
+        sendCommand({ kind: 'cancel' });
+      }
+
+      const clientTurnId = `user-${Date.now()}`;
+      setMessages((prev) => [
+        ...prev,
+        { id: clientTurnId, role: 'user', text, timestamp: new Date().toISOString() },
+      ]);
+      setErrorBanner(null);
+      setSubtitle('');
+      setTurnState((prev) => reduceTurnState(prev, { kind: 'prompt_sent', turnId: clientTurnId }));
+      sendCommand({ kind: 'prompt', text });
+    },
+    [sendCommand],
+  );
+
+  const answerPermission = useCallback(
+    (requestId: string, optionId: string) => {
+      setTurnState((prev) => reduceTurnState(prev, { kind: 'permission_decided' }));
+      sendCommand({ kind: 'permission_response', requestId, optionId });
+    },
+    [sendCommand],
+  );
+
+  const setModel = useCallback(
+    (model: string) => {
+      setCurrentModel(model);
+      sendCommand({ kind: 'set_model', model });
+    },
+    [sendCommand],
+  );
+
+  const setThoughtLevel = useCallback(
+    (thoughtLevel: string) => {
+      setCurrentThoughtLevel(thoughtLevel);
+      sendCommand({ kind: 'set_thought_level', thoughtLevel });
+    },
+    [sendCommand],
+  );
+
+  const startNewSession = useCallback(() => {
+    voiceRef.current?.interrupt();
+    setMessages([]);
+    setSubtitle('');
+    setTurnState(INITIAL_TURN_STATE);
+    sendCommand({ kind: 'session_new' });
+  }, [sendCommand]);
+
+  const loadSession = useCallback(
+    (sid: string) => {
+      voiceRef.current?.interrupt();
+      setMessages([]);
+      setSubtitle('');
+      setTurnState(INITIAL_TURN_STATE);
+      sendCommand({ kind: 'session_load', sessionId: sid });
+    },
+    [sendCommand],
+  );
+
+  const createLoop = useCallback(
+    (job: LoopCreateInput) => sendCommand({ kind: 'loop_create', job }),
+    [sendCommand],
+  );
+
+  const toggleLoop = useCallback(
+    (id: string, enabled: boolean) => sendCommand({ kind: 'loop_toggle', id, enabled }),
+    [sendCommand],
+  );
+
+  const runLoopNow = useCallback(
+    (id: string) => sendCommand({ kind: 'loop_run_now', id }),
+    [sendCommand],
+  );
+
+  const deleteLoop = useCallback(
+    (id: string) => sendCommand({ kind: 'loop_delete', id }),
+    [sendCommand],
+  );
+
+  const dismissToast = useCallback((id: string) => {
+    setLoopToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const previewMood = useCallback((mood: AvatarMood) => {
+    setTurnState((prev) => reduceTurnState(prev, { kind: 'mood_updated', mood }));
+  }, []);
+
+  const testVoice = useCallback((sampleText: string) => {
+    voiceRef.current?.interrupt();
+    setSubtitle(sampleText);
+    voiceRef.current?.enqueue(sampleText);
+  }, []);
+
+  const subscribeMouth = useCallback((cb: (amount: number, vowel?: MouthVowel) => void) => {
+    return voiceRef.current ? voiceRef.current.onMouthFrame(cb) : () => undefined;
+  }, []);
+
+  const uploadWallpaper = useCallback(
+    async (file: File) => {
+      const res = await fetch('/api/upload/wallpaper', {
+        method: 'POST',
+        headers: { 'Content-Type': file.type || 'image/png' },
+        body: file,
+      });
+      if (!res.ok) {
+        setErrorBanner('Wallpaper upload failed.');
+        return;
+      }
+      const data = (await res.json()) as { url: string };
+      updateSettings({ wallpaper: { ...settings.wallpaper, imageUrl: data.url } });
+    },
+    [settings.wallpaper, updateSettings],
+  );
+
+  const uploadAvatar = useCallback(
+    async (file: File) => {
+      const res = await fetch('/api/upload/avatar', {
+        method: 'POST',
+        headers: { 'Content-Type': file.type || 'image/png' },
+        body: file,
+      });
+      if (!res.ok) {
+        setErrorBanner('Avatar upload failed.');
+        return;
+      }
+      const data = (await res.json()) as { url: string };
+      updateSettings({ avatarUrl: data.url });
+    },
+    [updateSettings],
+  );
+
+  return {
+    connected,
+    statusMessage,
+    tierName,
+    sessionId,
+    currentModel,
+    models,
+    currentThoughtLevel,
+    thoughtLevels,
+    sessions,
+    capabilities,
+    turnState,
+    messages,
+    subtitle,
+    loops,
+    loopToasts,
+    settings,
+    errorBanner,
+    updateSettings,
+    resetSettings,
+    sendPrompt,
+    bargeInStop,
+    answerPermission,
+    setModel,
+    setThoughtLevel,
+    startNewSession,
+    loadSession,
+    createLoop,
+    toggleLoop,
+    runLoopNow,
+    deleteLoop,
+    dismissToast,
+    previewMood,
+    testVoice,
+    subscribeMouth,
+    uploadWallpaper,
+    uploadAvatar,
+  };
+}

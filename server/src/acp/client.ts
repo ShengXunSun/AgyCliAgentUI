@@ -1,0 +1,698 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import readline from 'node:readline';
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import {
+  DualChannelStreamParser,
+  type ModelOption,
+  type PermissionOption,
+  type PermissionRequest,
+  type ServerEvent,
+  type SessionSummary,
+} from '@astra/shared';
+import { logEvent } from '../logger.js';
+
+export interface AcpProcessLike {
+  readonly stdin: NodeJS.WritableStream;
+  readonly stdout: NodeJS.ReadableStream;
+  readonly stderr: NodeJS.ReadableStream;
+  kill(): boolean;
+  on(event: 'exit', listener: (code: number | null) => void): unknown;
+}
+
+export type AcpSpawner = (binary: string, args: string[], cwd: string) => AcpProcessLike;
+
+export interface AcpClientOptions {
+  readonly cwd: string;
+  readonly binaryPath?: string;
+  readonly spawner?: AcpSpawner;
+  readonly defaultModel?: string;
+  readonly defaultThoughtLevel?: string;
+  readonly onEvent: (event: ServerEvent) => void;
+}
+
+const COMPANION_PERSONA = [
+  'You are Astra, a warm, witty, capable desktop AI companion speaking to the user inside a visual companion stage.',
+  'Start replies with one optional mood tag on the first line when appropriate: [mood:neutral], [mood:happy], [mood:thinking], [mood:surprised], or [mood:apologetic].',
+  'Keep conversational replies concise, lively, and natural to read alongside character speech blips.',
+  'When the user asks about Google Calendar, Google Drive, Docs, or Gmail, use your connected gcalendar, gdrive, gdocs, or gmail skills directly.',
+].join(' ');
+
+const JsonRpcEnvelopeSchema = z.object({
+  jsonrpc: z.string().optional(),
+  id: z.union([z.number(), z.string()]).optional(),
+  method: z.string().optional(),
+  params: z.unknown().optional(),
+  result: z.unknown().optional(),
+  error: z.object({ code: z.number().optional(), message: z.string() }).optional(),
+});
+
+interface PendingRpc {
+  readonly resolve: (value: unknown) => void;
+  readonly reject: (err: Error) => void;
+  readonly timer: NodeJS.Timeout;
+}
+
+export function resolveAgyBinary(override?: string): string {
+  if (override && override.trim().length > 0) return override;
+  if (process.env.AGY_BIN && existsSync(process.env.AGY_BIN)) {
+    return process.env.AGY_BIN;
+  }
+  const localAppData = process.env.LOCALAPPDATA;
+  if (localAppData) {
+    const candidate = join(localAppData, 'agy', 'bin', 'agy.exe');
+    if (existsSync(candidate)) return candidate;
+  }
+  return process.platform === 'win32' ? 'agy.exe' : 'agy';
+}
+
+function defaultSpawn(binary: string, args: string[], cwd: string): ChildProcessWithoutNullStreams {
+  return spawn(binary, args, {
+    cwd,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return null;
+}
+
+function extractConfigOptions(
+  raw: unknown,
+): {
+  models: ModelOption[];
+  currentModel: string;
+  thoughtLevels: ModelOption[];
+  currentThoughtLevel: string;
+} {
+  let models: ModelOption[] = [];
+  let currentModel = 'gemini-4-hydrogen';
+  let thoughtLevels: ModelOption[] = [];
+  let currentThoughtLevel = 'low';
+
+  if (!Array.isArray(raw)) {
+    return { models, currentModel, thoughtLevels, currentThoughtLevel };
+  }
+
+  for (const entry of raw) {
+    const rec = asRecord(entry);
+    if (!rec) continue;
+    const id = typeof rec.id === 'string' ? rec.id : '';
+    const optionsRaw = Array.isArray(rec.options) ? rec.options : [];
+    const parsedOptions: ModelOption[] = [];
+    for (const opt of optionsRaw) {
+      const o = asRecord(opt);
+      if (o && typeof o.value === 'string' && typeof o.name === 'string') {
+        parsedOptions.push({ value: o.value, name: o.name });
+      }
+    }
+    if (id === 'model') {
+      models = parsedOptions;
+      if (typeof rec.currentValue === 'string') currentModel = rec.currentValue;
+    } else if (id === 'thought_level') {
+      thoughtLevels = parsedOptions;
+      if (typeof rec.currentValue === 'string') currentThoughtLevel = rec.currentValue;
+    }
+  }
+
+  return { models, currentModel, thoughtLevels, currentThoughtLevel };
+}
+
+export class AcpClient {
+  private readonly options: AcpClientOptions;
+  private proc: AcpProcessLike | null = null;
+  private nextId = 1;
+  private readonly pending = new Map<number | string, PendingRpc>();
+  private readonly pendingPermissions = new Map<
+    string,
+    { readonly rpcId: number | string }
+  >();
+  private readonly parser = new DualChannelStreamParser();
+
+  private activeSessionId: string | null = null;
+  private activeTurnId: string | null = null;
+  private tierName = 'Antigravity';
+  private models: ModelOption[] = [];
+  private currentModel = 'gemini-4-hydrogen';
+  private thoughtLevels: ModelOption[] = [];
+  private currentThoughtLevel = 'low';
+  private capabilities = { gcalendar: false, gdrive: false, schedule: false };
+  private usedTokens: number | undefined;
+  private contextSize: number | undefined;
+  private turnQueue: Promise<void> = Promise.resolve();
+  private capturingBuffer: string[] | null = null;
+
+  public constructor(options: AcpClientOptions) {
+    this.options = options;
+  }
+
+  public async start(): Promise<void> {
+    if (this.proc) return;
+    const binary = resolveAgyBinary(this.options.binaryPath);
+    const spawner = this.options.spawner ?? defaultSpawn;
+
+    this.options.onEvent({
+      kind: 'status',
+      state: 'connecting',
+      message: 'Starting agy acp runtime...',
+    });
+
+    const proc = spawner(binary, ['acp'], this.options.cwd);
+    this.proc = proc;
+
+    const rl = readline.createInterface({ input: proc.stdout });
+    rl.on('line', (line) => {
+      this.handleLine(line);
+    });
+
+    proc.stderr.on('data', (chunk: Buffer | string) => {
+      const text = chunk.toString().trim();
+      if (text.length > 0) {
+        logEvent('warn', 'acp_stderr', { text: text.slice(0, 400) });
+      }
+    });
+
+    proc.on('exit', (code) => {
+      logEvent('warn', 'acp_exit', { code });
+      this.rejectAllPending(new Error(`agy acp exited with code ${String(code)}`));
+      this.proc = null;
+      this.activeSessionId = null;
+      this.options.onEvent({
+        kind: 'status',
+        state: 'error',
+        message: `agy acp exited (${String(code)})`,
+      });
+    });
+
+    await this.rpc('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+      },
+      clientInfo: { name: 'astra-companion', version: '0.1.0' },
+    });
+
+    await this.createNewSession();
+  }
+
+  public async createNewSession(): Promise<string> {
+    const raw = await this.rpc('session/new', {
+      cwd: this.options.cwd,
+      mcpServers: [],
+      _meta: {
+        antigravity: {
+          systemPrompt: {
+            append: COMPANION_PERSONA,
+          },
+        },
+      },
+    });
+
+    const rec = asRecord(raw);
+    const sessionId = typeof rec?.sessionId === 'string' ? rec.sessionId : '';
+    if (!sessionId) {
+      throw new Error('ACP session/new returned no sessionId');
+    }
+    this.activeSessionId = sessionId;
+
+    const cfg = extractConfigOptions(rec?.configOptions);
+    if (cfg.models.length > 0) this.models = cfg.models;
+    this.currentModel = cfg.currentModel;
+    if (cfg.thoughtLevels.length > 0) this.thoughtLevels = cfg.thoughtLevels;
+    this.currentThoughtLevel = cfg.currentThoughtLevel;
+
+    const meta = asRecord(rec?._meta);
+    const agyMeta = asRecord(meta?.antigravity);
+    const tier = asRecord(agyMeta?.tier);
+    if (tier && typeof tier.name === 'string' && tier.name.length > 0) {
+      this.tierName = tier.name;
+    }
+
+    const desiredModel = this.options.defaultModel ?? 'gemini-4-hydrogen';
+    if (
+      this.models.some((m) => m.value === desiredModel) &&
+      this.currentModel !== desiredModel
+    ) {
+      await this.setModel(desiredModel);
+    }
+
+    const desiredThought = this.options.defaultThoughtLevel ?? 'low';
+    if (
+      this.thoughtLevels.some((t) => t.value === desiredThought) &&
+      this.currentThoughtLevel !== desiredThought
+    ) {
+      await this.setThoughtLevel(desiredThought);
+    }
+
+    return sessionId;
+  }
+
+  public async listSessions(): Promise<SessionSummary[]> {
+    try {
+      const raw = await this.rpc('session/list', { cwd: this.options.cwd });
+      const rec = asRecord(raw);
+      const list = Array.isArray(rec?.sessions) ? rec.sessions : [];
+      const out: SessionSummary[] = [];
+      for (const item of list) {
+        const row = asRecord(item);
+        const sid = typeof row?.sessionId === 'string' ? row.sessionId : '';
+        if (!sid) continue;
+        const title =
+          typeof row?.title === 'string' && row.title.trim().length > 0
+            ? row.title
+            : sid.slice(0, 8);
+        const updatedAt = typeof row?.updatedAt === 'string' ? row.updatedAt : undefined;
+        out.push({ sessionId: sid, title, updatedAt });
+      }
+      return out.slice(0, 30);
+    } catch (err) {
+      logEvent('warn', 'acp_list_sessions_failed', { error: String(err) });
+      return [];
+    }
+  }
+
+  public async loadSession(sessionId: string): Promise<void> {
+    await this.rpc('session/load', {
+      sessionId,
+      cwd: this.options.cwd,
+      mcpServers: [],
+    });
+    this.activeSessionId = sessionId;
+  }
+
+  public async setModel(model: string): Promise<void> {
+    if (!this.activeSessionId) return;
+    await this.rpc('session/set_config_option', {
+      sessionId: this.activeSessionId,
+      configId: 'model',
+      value: model,
+    });
+    this.currentModel = model;
+  }
+
+  public async setThoughtLevel(thoughtLevel: string): Promise<void> {
+    if (!this.activeSessionId) return;
+    await this.rpc('session/set_config_option', {
+      sessionId: this.activeSessionId,
+      configId: 'thought_level',
+      value: thoughtLevel,
+    });
+    this.currentThoughtLevel = thoughtLevel;
+  }
+
+  public getReadySnapshot(loops: ServerEvent extends never ? never : unknown[]): Extract<
+    ServerEvent,
+    { kind: 'session_ready' }
+  > {
+    return {
+      kind: 'session_ready',
+      sessionId: this.activeSessionId ?? '',
+      tierName: this.tierName,
+      currentModel: this.currentModel,
+      models: this.models,
+      currentThoughtLevel: this.currentThoughtLevel,
+      thoughtLevels: this.thoughtLevels,
+      sessions: [],
+      loops: loops as Extract<ServerEvent, { kind: 'session_ready' }>['loops'],
+      capabilities: { ...this.capabilities },
+    };
+  }
+
+  public prompt(text: string): Promise<void> {
+    const task = this.turnQueue.then(() => this.runInteractiveTurn(text));
+    this.turnQueue = task.catch(() => undefined);
+    return task;
+  }
+
+  public runSerializedBackgroundPrompt(promptText: string): Promise<string> {
+    let result = '';
+    const task = this.turnQueue.then(async () => {
+      if (!this.proc) await this.start();
+      const rawSession = await this.rpc('session/new', {
+        cwd: this.options.cwd,
+        mcpServers: [],
+      });
+      const rec = asRecord(rawSession);
+      const bgSessionId = typeof rec?.sessionId === 'string' ? rec.sessionId : '';
+      if (!bgSessionId) {
+        throw new Error('Failed to create background ACP session');
+      }
+      const prevCapture = this.capturingBuffer;
+      const chunks: string[] = [];
+      this.capturingBuffer = chunks;
+      try {
+        await this.rpc(
+          'session/prompt',
+          {
+            sessionId: bgSessionId,
+            prompt: [{ type: 'text', text: promptText }],
+          },
+          180_000,
+        );
+        result = chunks.join('').trim();
+      } finally {
+        this.capturingBuffer = prevCapture;
+        await this.rpc('session/close', { sessionId: bgSessionId }).catch(() => undefined);
+      }
+    });
+    this.turnQueue = task.catch(() => undefined);
+    return task.then(() => result);
+  }
+
+  public async cancel(): Promise<void> {
+    for (const [reqId, entry] of this.pendingPermissions.entries()) {
+      this.writeRaw({
+        jsonrpc: '2.0',
+        id: entry.rpcId,
+        result: { outcome: { outcome: 'cancelled' } },
+      });
+      this.pendingPermissions.delete(reqId);
+    }
+
+    if (!this.activeSessionId || !this.proc) return;
+    try {
+      this.writeRaw({
+        jsonrpc: '2.0',
+        method: 'session/cancel',
+        params: { sessionId: this.activeSessionId },
+      });
+    } catch (err) {
+      logEvent('warn', 'acp_cancel_failed', { error: String(err) });
+    }
+  }
+
+  public respondToPermission(requestId: string, optionId: string): boolean {
+    const pending = this.pendingPermissions.get(requestId);
+    if (!pending) return false;
+    this.pendingPermissions.delete(requestId);
+    this.writeRaw({
+      jsonrpc: '2.0',
+      id: pending.rpcId,
+      result: {
+        outcome: {
+          outcome: 'selected',
+          optionId,
+        },
+      },
+    });
+    return true;
+  }
+
+  public async stop(): Promise<void> {
+    if (!this.proc) return;
+    const sid = this.activeSessionId;
+    if (sid) {
+      await this.rpc('session/close', { sessionId: sid }, 2000).catch(() => undefined);
+    }
+    this.proc.kill();
+    this.proc = null;
+    this.activeSessionId = null;
+  }
+
+  private async runInteractiveTurn(text: string): Promise<void> {
+    if (!this.proc || !this.activeSessionId) {
+      await this.start();
+    }
+    const sid = this.activeSessionId;
+    if (!sid) throw new Error('ACP session is not ready');
+
+    const turnId = randomUUID();
+    this.activeTurnId = turnId;
+    this.parser.reset();
+
+    try {
+      const rawResult = await this.rpc(
+        'session/prompt',
+        {
+          sessionId: sid,
+          prompt: [{ type: 'text', text }],
+        },
+        180_000,
+      );
+
+      for (const tailSentence of this.parser.flush()) {
+        this.options.onEvent({
+          kind: 'speakable_sentence',
+          turnId,
+          sentence: tailSentence,
+        });
+      }
+
+      const rec = asRecord(rawResult);
+      const stopReason = typeof rec?.stopReason === 'string' ? rec.stopReason : 'end_turn';
+      this.options.onEvent({
+        kind: 'turn_complete',
+        turnId,
+        stopReason,
+        usedTokens: this.usedTokens,
+        contextSize: this.contextSize,
+      });
+    } catch (err) {
+      this.options.onEvent({
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      });
+      this.options.onEvent({
+        kind: 'turn_complete',
+        turnId,
+        stopReason: 'error',
+      });
+    } finally {
+      this.activeTurnId = null;
+    }
+  }
+
+  private handleLine(line: string): void {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) return;
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(trimmed);
+    } catch {
+      logEvent('warn', 'acp_non_json_line', { sample: trimmed.slice(0, 120) });
+      return;
+    }
+
+    const parsed = JsonRpcEnvelopeSchema.safeParse(parsedJson);
+    if (!parsed.success) return;
+    const msg = parsed.data;
+
+    if (msg.id !== undefined && msg.method !== undefined) {
+      this.handleIncomingRequest(msg.id, msg.method, msg.params);
+      return;
+    }
+
+    if (msg.id !== undefined && this.pending.has(msg.id)) {
+      const entry = this.pending.get(msg.id);
+      if (!entry) return;
+      this.pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.error) {
+        entry.reject(new Error(msg.error.message));
+      } else {
+        entry.resolve(msg.result);
+      }
+      return;
+    }
+
+    if (msg.method === 'session/update') {
+      this.handleSessionUpdate(msg.params);
+    }
+  }
+
+  private handleIncomingRequest(
+    rpcId: number | string,
+    method: string,
+    params: unknown,
+  ): void {
+    if (method !== 'session/request_permission') {
+      this.writeRaw({
+        jsonrpc: '2.0',
+        id: rpcId,
+        error: { code: -32601, message: `Unsupported client RPC: ${method}` },
+      });
+      return;
+    }
+
+    const rec = asRecord(params);
+    const toolCall = asRecord(rec?.toolCall);
+    const title =
+      typeof toolCall?.title === 'string' && toolCall.title.length > 0
+        ? toolCall.title
+        : 'Permission requested';
+    const rawKind = typeof toolCall?.kind === 'string' ? toolCall.kind : 'tool';
+    const rawInput = toolCall?.rawInput ? JSON.stringify(toolCall.rawInput) : '';
+    const description = rawInput.length > 0 ? `${rawKind}: ${rawInput.slice(0, 260)}` : rawKind;
+
+    const rawOptions = Array.isArray(rec?.options) ? rec.options : [];
+    const options: PermissionOption[] = [];
+    for (const item of rawOptions) {
+      const opt = asRecord(item);
+      if (opt && typeof opt.optionId === 'string' && typeof opt.name === 'string') {
+        options.push({
+          optionId: opt.optionId,
+          name: opt.name,
+          kind: typeof opt.kind === 'string' ? opt.kind : undefined,
+        });
+      }
+    }
+    if (options.length === 0) {
+      options.push(
+        { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+      );
+    }
+
+    const requestId = randomUUID();
+    this.pendingPermissions.set(requestId, { rpcId });
+
+    const request: PermissionRequest = {
+      requestId,
+      title,
+      description,
+      options,
+    };
+    this.options.onEvent({
+      kind: 'permission_request',
+      request,
+    });
+  }
+
+  private handleSessionUpdate(params: unknown): void {
+    const rec = asRecord(params);
+    const sessionId = typeof rec?.sessionId === 'string' ? rec.sessionId : '';
+    const update = asRecord(rec?.update);
+    if (!update) return;
+
+    const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : '';
+
+    if (kind === 'available_commands_update') {
+      const cmds = Array.isArray(update.availableCommands) ? update.availableCommands : [];
+      for (const item of cmds) {
+        const c = asRecord(item);
+        const name = typeof c?.name === 'string' ? c.name.toLowerCase() : '';
+        if (name === 'gcalendar') this.capabilities.gcalendar = true;
+        if (name === 'gdrive') this.capabilities.gdrive = true;
+        if (name === 'schedule') this.capabilities.schedule = true;
+      }
+      return;
+    }
+
+    if (kind === 'config_option_update') {
+      const cfg = extractConfigOptions(update.configOptions);
+      if (cfg.models.length > 0) this.models = cfg.models;
+      this.currentModel = cfg.currentModel;
+      if (cfg.thoughtLevels.length > 0) this.thoughtLevels = cfg.thoughtLevels;
+      this.currentThoughtLevel = cfg.currentThoughtLevel;
+      return;
+    }
+
+    if (kind === 'usage_update') {
+      if (typeof update.used === 'number') this.usedTokens = update.used;
+      if (typeof update.size === 'number') this.contextSize = update.size;
+      return;
+    }
+
+    if (this.capturingBuffer !== null && sessionId !== this.activeSessionId) {
+      if (kind === 'agent_message_chunk') {
+        const content = asRecord(update.content);
+        if (content?.type === 'text' && typeof content.text === 'string') {
+          this.capturingBuffer.push(content.text);
+        }
+      }
+      return;
+    }
+
+    const turnId = this.activeTurnId;
+    if (!turnId) return;
+
+    if (kind === 'agent_message_chunk') {
+      const content = asRecord(update.content);
+      if (content?.type === 'text' && typeof content.text === 'string') {
+        const split = this.parser.push(content.text);
+        for (const mood of split.moods) {
+          this.options.onEvent({ kind: 'mood_change', mood });
+        }
+        if (split.displayText.length > 0) {
+          this.options.onEvent({
+            kind: 'text_delta',
+            turnId,
+            text: split.displayText,
+          });
+        }
+        for (const sentence of split.speakableSentences) {
+          this.options.onEvent({
+            kind: 'speakable_sentence',
+            turnId,
+            sentence,
+          });
+        }
+      }
+      return;
+    }
+
+    if (kind === 'agent_thought_chunk') {
+      const content = asRecord(update.content);
+      if (content?.type === 'text' && typeof content.text === 'string') {
+        this.options.onEvent({
+          kind: 'thought_delta',
+          turnId,
+          text: content.text,
+        });
+      }
+      return;
+    }
+
+    if (kind === 'tool_call' || kind === 'tool_call_update') {
+      const title =
+        typeof update.title === 'string' && update.title.length > 0
+          ? update.title
+          : typeof update.toolCallId === 'string'
+            ? update.toolCallId
+            : 'tool';
+      const status = typeof update.status === 'string' ? update.status : 'running';
+      this.options.onEvent({
+        kind: 'tool_update',
+        turnId,
+        toolName: title,
+        status,
+      });
+    }
+  }
+
+  private rpc(method: string, params: unknown, timeoutMs = 20_000): Promise<unknown> {
+    if (!this.proc) {
+      return Promise.reject(new Error('agy acp process is not running'));
+    }
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`ACP timeout on ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.writeRaw({ jsonrpc: '2.0', id, method, params });
+    });
+  }
+
+  private writeRaw(payload: unknown): void {
+    if (!this.proc) throw new Error('ACP process unavailable');
+    this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+  }
+
+  private rejectAllPending(err: Error): void {
+    for (const [id, entry] of this.pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+      this.pending.delete(id);
+    }
+  }
+}

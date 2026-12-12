@@ -1,0 +1,19 @@
+appId: com.astra.companion
+productName: AstraCompanion
+directories:
+  output: release
+asar: true
+files:
+  - package.json
+  - electron/dist/main.cjs
+  - electron/preload.cjs
+  - web/dist/**/*
+  - "!node_modules/**/*"
+win:
+  target:
+    - target: portable
+      arch:
+        - x64
+  signAndEditExecutable: false
+portable:
+  artifactName: AstraCompanion-${version}-portable.exe

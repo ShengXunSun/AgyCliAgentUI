@@ -1,0 +1,50 @@
+{
+  "name": "astra-companion",
+  "version": "0.1.1",
+  "author": "ShengXunSun",
+  "private": true,
+  "description": "Embodied Antigravity AI companion with reactive avatar, custom wallpaper stage, bibibobo voice synthesis, Google Calendar & Drive via agy acp, and persistent loop tasks.",
+  "type": "module",
+  "main": "electron/dist/main.cjs",
+  "workspaces": [
+    "shared",
+    "server",
+    "web",
+    "electron"
+  ],
+  "scripts": {
+    "build:shared": "tsc -p shared/tsconfig.json",
+    "build:server": "tsc -p server/tsconfig.json",
+    "build:web": "npm --workspace=web run build",
+    "build:electron": "tsc --noEmit -p electron/tsconfig.json && node electron/bundle.mjs",
+    "build": "npm run build:shared && npm run build:server && npm run build:web && npm run build:electron",
+    "typecheck": "tsc --noEmit -p shared/tsconfig.json && tsc --noEmit -p server/tsconfig.json && tsc --noEmit -p web/tsconfig.json && tsc --noEmit -p electron/tsconfig.json",
+    "test": "vitest run",
+    "dev:server": "npm run build:shared && npm run build:server && node server/dist/cli.js",
+    "dev:web": "npm --workspace=web run dev",
+    "start:electron": "npm run build && electron .",
+    "package:exe": "npm run build && electron-builder --win --config electron-builder.yml"
+  },
+  "dependencies": {
+    "croner": "^9.0.0",
+    "ws": "^8.18.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/dompurify": "^3.2.0",
+    "@types/node": "^22.13.10",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@types/ws": "^8.18.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "dompurify": "^3.2.4",
+    "electron": "^35.0.2",
+    "electron-builder": "^26.0.12",
+    "marked": "^15.0.7",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.2",
+    "vitest": "^3.0.9"
+  }
+}
