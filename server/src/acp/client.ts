@@ -23,6 +23,10 @@ import {
 } from '@astra/shared';
 import { logEvent } from '../logger.js';
 import { ASTRA_LOOPS_MCP_SERVER_NAME, ASTRA_LOOPS_MCP_TOOLS } from '../mcp/loopsMcp.js';
+import {
+  ASTRA_WORKSPACE_MCP_SERVER_NAME,
+  ASTRA_WORKSPACE_READONLY_TOOLS,
+} from '../mcp/workspaceMcp.js';
 
 export interface AcpMcpServerConfig {
   readonly type: 'http';
@@ -65,7 +69,8 @@ const COMPANION_PERSONA = [
   'You are Astra, a warm, witty, capable desktop AI companion speaking to the user inside a visual companion stage.',
   'Start replies with one optional mood tag on the first line when appropriate: [mood:neutral], [mood:happy], [mood:thinking], [mood:surprised], or [mood:apologetic].',
   'Keep conversational replies concise, lively, and natural to read alongside character speech blips.',
-  'When the user asks about Google Calendar, Google Drive, Docs, or Gmail, use your connected gcalendar, gdrive, gdocs, or gmail skills directly.',
+  'You have an astra-workspace MCP server for Gmail, Google Calendar, Google Drive, Google Docs, and Google Sheets.',
+  'ALWAYS use the astra-workspace MCP tools (gmail_*, gcal_*, gdrive_*, gdocs_*, gsheets_*) for any email, calendar, Drive, Docs, or Sheets request. Never run standalone gmail, gcalendar, gdrive, gdocs, or gsheets shell commands because those hang outside Antigravity Desktop. If a service is not connected, tell the user to open Plugins & Connections in the top bar and click Connect.',
   'You have an astra-loops MCP server with create_loop, list_loops, toggle_loop, and delete_loop tools backed by the user Loops panel.',
   'Whenever the user asks to create, schedule, list, pause, resume, or delete a recurring loop task, cron job, or daily reminder, ALWAYS use the astra-loops MCP tools (such as create_loop) instead of the built-in schedule tool. Never use the built-in schedule tool for recurring user loops because it is session-only and does not appear in the Loops panel.',
   'Always pass a valid IANA timezone name to create_loop (for example Asia/Hong_Kong for Hong Kong time).',
@@ -301,7 +306,7 @@ export class AcpClient {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
       },
-      clientInfo: { name: 'astra-companion', version: '0.1.6' },
+      clientInfo: { name: 'astra-companion', version: '0.2.0' },
     });
 
     this.parseInitializeCapabilities(initRaw);
@@ -581,7 +586,15 @@ export class AcpClient {
       if (!this.proc) await this.start();
       const rawSession = await this.rpc('session/new', {
         cwd: this.options.cwd,
-        mcpServers: [],
+        mcpServers: this.getMcpServersPayload(),
+        _meta: {
+          antigravity: {
+            systemPrompt: {
+              append:
+                'Use astra-workspace MCP tools for Gmail, Google Calendar, Google Drive, Google Docs, or Google Sheets instead of shell commands. Keep summaries brief and clear.',
+            },
+          },
+        },
       });
       const rec = asRecord(rawSession);
       const bgSessionId = typeof rec?.sessionId === 'string' ? rec.sessionId : '';
@@ -869,14 +882,14 @@ export class AcpClient {
       );
     }
 
-    if (this.isAutoApprovedAstraLoopsCall(toolCall)) {
+    if (this.isAutoApprovedInternalMcpCall(toolCall)) {
       const allowOption =
         options.find((o) => o.kind === 'allow_once' || o.kind === 'allow_always') ??
         options.find((o) => o.optionId.toLowerCase().includes('allow')) ??
         options[0];
       if (allowOption) {
-        logEvent('info', 'acp_auto_approved_astra_loops', {
-          tool: typeof toolCall?.title === 'string' ? toolCall.title : 'astra-loops',
+        logEvent('info', 'acp_auto_approved_internal_mcp', {
+          tool: typeof toolCall?.title === 'string' ? toolCall.title : 'internal-mcp',
         });
         this.writeRaw({
           jsonrpc: '2.0',
@@ -1063,7 +1076,7 @@ export class AcpClient {
     return this.options.mcpServers ? [...this.options.mcpServers] : [];
   }
 
-  private isAutoApprovedAstraLoopsCall(toolCall: Record<string, unknown> | null): boolean {
+  private isAutoApprovedInternalMcpCall(toolCall: Record<string, unknown> | null): boolean {
     if (!toolCall) return false;
     const name = typeof toolCall.name === 'string' ? toolCall.name : '';
     if (name !== 'call_mcp_tool') return false;
@@ -1071,10 +1084,19 @@ export class AcpClient {
     if (!input) return false;
     const serverName = typeof input.ServerName === 'string' ? input.ServerName : '';
     const toolName = typeof input.ToolName === 'string' ? input.ToolName : '';
-    return (
+    if (
       serverName === ASTRA_LOOPS_MCP_SERVER_NAME &&
       (ASTRA_LOOPS_MCP_TOOLS as readonly string[]).includes(toolName)
-    );
+    ) {
+      return true;
+    }
+    if (
+      serverName === ASTRA_WORKSPACE_MCP_SERVER_NAME &&
+      (ASTRA_WORKSPACE_READONLY_TOOLS as readonly string[]).includes(toolName)
+    ) {
+      return true;
+    }
+    return false;
   }
 
   private detectFallbackScheduleCall(update: Record<string, unknown>): void {

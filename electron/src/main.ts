@@ -1,6 +1,26 @@
-import { app, BrowserWindow, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, safeStorage, shell } from 'electron';
 import { join } from 'node:path';
-import { startBridgeServer, type RunningBridge } from '@astra/server';
+import { startBridgeServer, type RunningBridge, type SecretBox } from '@astra/server';
+
+function createElectronSecretBox(): SecretBox | undefined {
+  if (!safeStorage.isEncryptionAvailable()) return undefined;
+  return {
+    kind: 'dpapi',
+    encrypt(plaintext: string): string {
+      return `dpapi:${safeStorage.encryptString(plaintext).toString('base64')}`;
+    },
+    decrypt(ciphertext: string): string {
+      if (ciphertext.startsWith('dpapi:')) {
+        const buf = Buffer.from(ciphertext.slice('dpapi:'.length), 'base64');
+        return safeStorage.decryptString(buf);
+      }
+      if (ciphertext.startsWith('plain:')) {
+        return Buffer.from(ciphertext.slice('plain:'.length), 'base64').toString('utf8');
+      }
+      return ciphertext;
+    },
+  };
+}
 
 let mainWindow: BrowserWindow | null = null;
 let bridge: RunningBridge | null = null;
@@ -48,6 +68,7 @@ async function createAppWindow(): Promise<void> {
     cwd,
     dataDir,
     webDistDir,
+    secretBox: createElectronSecretBox(),
   });
 
   if (shuttingDown) {

@@ -12,17 +12,13 @@ declare global {
   }
 }
 
-export type DockTab = 'chats' | 'transcript' | 'usage' | 'loops' | 'tweaks';
+export type DockTab = 'chats' | 'transcript' | 'usage' | 'loops' | 'plugins' | 'tweaks';
 
 export interface TitleBarProps {
   readonly connected: boolean;
   readonly tierName: string;
   readonly phase: TurnPhase;
-  readonly capabilities: {
-    readonly gcalendar: boolean;
-    readonly gdrive: boolean;
-    readonly schedule: boolean;
-  };
+  readonly workspaceConnectedCount: number;
   readonly muted: boolean;
   readonly activeDock: DockTab | null;
   readonly chatCount: number;
@@ -50,8 +46,15 @@ export function TitleBar(props: TitleBarProps) {
         <span className={`pill phase-pill phase-${props.phase}`}>
           {PHASE_LABEL[props.phase]}
         </span>
-        {props.capabilities.gcalendar && <span className="pill cap-pill">Calendar</span>}
-        {props.capabilities.gdrive && <span className="pill cap-pill">Drive</span>}
+        {props.workspaceConnectedCount > 0 && (
+          <button
+            type="button"
+            className="pill cap-pill cap-pill-btn"
+            onClick={() => props.onToggleDock('plugins')}
+          >
+            Google ({props.workspaceConnectedCount}/5)
+          </button>
+        )}
       </div>
 
       <div className="titlebar-actions">
@@ -90,6 +93,15 @@ export function TitleBar(props: TitleBarProps) {
           onClick={() => props.onToggleDock('loops')}
         >
           Loops ({props.loopCount})
+        </button>
+        <button
+          type="button"
+          className={`tb-btn ${props.activeDock === 'plugins' ? 'active' : ''}`}
+          onClick={() => props.onToggleDock('plugins')}
+        >
+          {props.workspaceConnectedCount > 0
+            ? `Plugins (${props.workspaceConnectedCount})`
+            : 'Plugins'}
         </button>
         <button
           type="button"

@@ -6,6 +6,7 @@ import { ControlStrip } from './components/ControlStrip.js';
 import { ConversationsPanel } from './components/ConversationsPanel.js';
 import { LoopsPanel } from './components/LoopsPanel.js';
 import { PermissionCard } from './components/PermissionCard.js';
+import { PluginsPanel } from './components/PluginsPanel.js';
 import { StageAvatar } from './components/StageAvatar.js';
 import { TitleBar, type DockTab } from './components/TitleBar.js';
 import { TweakPanel } from './components/TweakPanel.js';
@@ -56,7 +57,7 @@ export function App() {
         connected={c.connected}
         tierName={c.tierName}
         phase={c.turnState.phase}
-        capabilities={c.capabilities}
+        workspaceConnectedCount={c.workspace.services.filter((s) => s.connected).length}
         muted={c.settings.voice.muted}
         activeDock={effectiveDock}
         chatCount={c.sessions.length}
@@ -216,6 +217,24 @@ export function App() {
                 onToggle={c.toggleLoop}
                 onRunNow={c.runLoopNow}
                 onDelete={c.deleteLoop}
+                onClose={() => setActiveDock(null)}
+              />
+            )}
+
+            {effectiveDock === 'plugins' && (
+              <PluginsPanel
+                workspace={c.workspace}
+                cliPlugins={c.cliPlugins}
+                pluginsBusy={c.pluginsBusy}
+                onSaveOAuthClient={c.saveWorkspaceOAuthClient}
+                onImportOAuthJson={c.importWorkspaceOAuthJson}
+                onClearOAuthClient={c.clearWorkspaceOAuthClient}
+                onConnectServices={c.connectWorkspaceServices}
+                onDisconnect={c.disconnectWorkspace}
+                onTestService={c.testWorkspaceService}
+                onRefreshPlugins={c.refreshCliPlugins}
+                onTogglePlugin={c.toggleCliPlugin}
+                onInstallPlugin={c.installCliPlugin}
                 onClose={() => setActiveDock(null)}
               />
             )}

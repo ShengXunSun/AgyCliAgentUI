@@ -4,6 +4,7 @@ import {
   ServerEventSchema,
   reduceTurnState,
   type AvatarMood,
+  type CliPluginSummary,
   type ClientCommand,
   type ContextUsage,
   type LayoutPreset,
@@ -14,6 +15,8 @@ import {
   type PlanQuota,
   type SessionSummary,
   type TurnState,
+  type WorkspaceServiceId,
+  type WorkspaceStatus,
 } from '@astra/shared';
 import { BibiboboVoiceOutput } from '../audio/BibiboboVoiceOutput.js';
 import type { VoiceSettings } from '../audio/VoiceOutput.js';
@@ -118,6 +121,52 @@ const EMPTY_CONTEXT_USAGE: ContextUsage = {
   sessionTotalTokens: 0,
 };
 
+const EMPTY_WORKSPACE_STATUS: WorkspaceStatus = {
+  hasOAuthClient: false,
+  clientIdPreview: '',
+  accountEmail: null,
+  oauthInProgress: false,
+  authUrl: null,
+  lastError: null,
+  services: [
+    {
+      id: 'gmail',
+      name: 'Gmail',
+      description: 'Search and read emails, manage labels and drafts, and send replies with approval.',
+      connected: false,
+      email: null,
+    },
+    {
+      id: 'gcalendar',
+      name: 'Google Calendar',
+      description: 'View schedules, check availability, and create, edit, or delete calendar events.',
+      connected: false,
+      email: null,
+    },
+    {
+      id: 'gdrive',
+      name: 'Google Drive',
+      description: 'Search folders, upload local files, update files in place, export, rename, and move.',
+      connected: false,
+      email: null,
+    },
+    {
+      id: 'gdocs',
+      name: 'Google Docs',
+      description: 'Create native Google Docs, read text, append paragraphs, and find-and-replace cleanly.',
+      connected: false,
+      email: null,
+    },
+    {
+      id: 'gsheets',
+      name: 'Google Sheets',
+      description: 'Create spreadsheets, read cell ranges, update values, and append rows.',
+      connected: false,
+      email: null,
+    },
+  ],
+};
+
 export interface CompanionController {
   readonly connected: boolean;
   readonly statusMessage: string;
@@ -144,6 +193,9 @@ export interface CompanionController {
   readonly subtitle: string;
   readonly loops: readonly LoopJob[];
   readonly loopToasts: readonly LoopToast[];
+  readonly workspace: WorkspaceStatus;
+  readonly cliPlugins: readonly CliPluginSummary[];
+  readonly pluginsBusy: string | null;
   readonly settings: CompanionSettings;
   readonly errorBanner: string | null;
   updateSettings(patch: Partial<CompanionSettings>): void;
@@ -172,6 +224,15 @@ export interface CompanionController {
   authenticate(methodId: string, apiKey?: string): void;
   logout(): void;
   retryConnect(): void;
+  saveWorkspaceOAuthClient(clientId: string, clientSecret: string): void;
+  importWorkspaceOAuthJson(rawJson: string): void;
+  clearWorkspaceOAuthClient(): void;
+  connectWorkspaceServices(services: readonly WorkspaceServiceId[]): void;
+  disconnectWorkspace(service?: WorkspaceServiceId): void;
+  testWorkspaceService(service: WorkspaceServiceId): void;
+  refreshCliPlugins(): void;
+  toggleCliPlugin(name: string, enabled: boolean): void;
+  installCliPlugin(target: string): void;
 }
 
 export function useCompanion(): CompanionController {
@@ -201,6 +262,9 @@ export function useCompanion(): CompanionController {
   const [subtitle, setSubtitle] = useState('');
   const [loops, setLoops] = useState<LoopJob[]>([]);
   const [loopToasts, setLoopToasts] = useState<LoopToast[]>([]);
+  const [workspace, setWorkspace] = useState<WorkspaceStatus>(EMPTY_WORKSPACE_STATUS);
+  const [cliPlugins, setCliPlugins] = useState<CliPluginSummary[]>([]);
+  const [pluginsBusy, setPluginsBusy] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -332,6 +396,8 @@ export function useCompanion(): CompanionController {
             setCanLogout(event.canLogout);
             setContextUsage(event.contextUsage);
             if (event.quota) setQuota(event.quota);
+            if (event.workspace) setWorkspace(event.workspace);
+            if (event.cliPlugins) setCliPlugins(event.cliPlugins);
             setAuthPrompt(null);
             setSetupPrompt(null);
             setStatusMessage('Ready');
@@ -451,6 +517,19 @@ export function useCompanion(): CompanionController {
 
           case 'loops_updated':
             setLoops(event.loops);
+            break;
+
+          case 'workspace_updated':
+            setWorkspace(event.workspace);
+            break;
+
+          case 'workspace_oauth_open':
+            window.open(event.url, '_blank', 'noopener,noreferrer');
+            break;
+
+          case 'plugins_updated':
+            setCliPlugins(event.plugins);
+            setPluginsBusy(event.busyMessage ?? null);
             break;
 
           case 'loop_fired': {
@@ -700,6 +779,63 @@ export function useCompanion(): CompanionController {
     sendCommand({ kind: 'retry_connect' });
   }, [sendCommand]);
 
+  const saveWorkspaceOAuthClient = useCallback(
+    (clientId: string, clientSecret: string) => {
+      sendCommand({ kind: 'workspace_save_oauth_client', clientId, clientSecret });
+    },
+    [sendCommand],
+  );
+
+  const importWorkspaceOAuthJson = useCallback(
+    (rawJson: string) => {
+      sendCommand({ kind: 'workspace_import_oauth_json', rawJson });
+    },
+    [sendCommand],
+  );
+
+  const clearWorkspaceOAuthClient = useCallback(() => {
+    sendCommand({ kind: 'workspace_clear_oauth_client' });
+  }, [sendCommand]);
+
+  const connectWorkspaceServices = useCallback(
+    (services: readonly WorkspaceServiceId[]) => {
+      sendCommand({ kind: 'workspace_connect', services: [...services] });
+    },
+    [sendCommand],
+  );
+
+  const disconnectWorkspace = useCallback(
+    (service?: WorkspaceServiceId) => {
+      sendCommand({ kind: 'workspace_disconnect', service });
+    },
+    [sendCommand],
+  );
+
+  const testWorkspaceService = useCallback(
+    (service: WorkspaceServiceId) => {
+      sendCommand({ kind: 'workspace_test', service });
+    },
+    [sendCommand],
+  );
+
+  const refreshCliPlugins = useCallback(() => {
+    sendCommand({ kind: 'plugins_refresh' });
+  }, [sendCommand]);
+
+  const toggleCliPlugin = useCallback(
+    (name: string, enabled: boolean) => {
+      sendCommand({ kind: 'plugin_toggle', name, enabled });
+    },
+    [sendCommand],
+  );
+
+  const installCliPlugin = useCallback(
+    (target: string) => {
+      sendCommand({ kind: 'plugin_install', target });
+    },
+    [sendCommand],
+  );
+
   return {
     connected,
     statusMessage,
@@ -722,6 +858,9 @@ export function useCompanion(): CompanionController {
     subtitle,
     loops,
     loopToasts,
+    workspace,
+    cliPlugins,
+    pluginsBusy,
     settings,
     errorBanner,
     updateSettings,
@@ -750,5 +889,14 @@ export function useCompanion(): CompanionController {
     authenticate,
     logout,
     retryConnect,
+    saveWorkspaceOAuthClient,
+    importWorkspaceOAuthJson,
+    clearWorkspaceOAuthClient,
+    connectWorkspaceServices,
+    disconnectWorkspace,
+    testWorkspaceService,
+    refreshCliPlugins,
+    toggleCliPlugin,
+    installCliPlugin,
   };
 }

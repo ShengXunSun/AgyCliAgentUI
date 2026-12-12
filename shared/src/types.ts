@@ -131,6 +131,47 @@ export const LoopCreateInputSchema = z.object({
 });
 export type LoopCreateInput = z.infer<typeof LoopCreateInputSchema>;
 
+export const WorkspaceServiceIdSchema = z.enum([
+  'gmail',
+  'gcalendar',
+  'gdrive',
+  'gdocs',
+  'gsheets',
+]);
+export type WorkspaceServiceId = z.infer<typeof WorkspaceServiceIdSchema>;
+
+export const WorkspaceServiceStateSchema = z.object({
+  id: WorkspaceServiceIdSchema,
+  name: z.string(),
+  description: z.string(),
+  connected: z.boolean(),
+  email: z.string().nullable(),
+  lastTestOk: z.boolean().nullable().optional(),
+  lastTestMessage: z.string().optional(),
+});
+export type WorkspaceServiceState = z.infer<typeof WorkspaceServiceStateSchema>;
+
+export const WorkspaceStatusSchema = z.object({
+  hasOAuthClient: z.boolean(),
+  clientIdPreview: z.string(),
+  accountEmail: z.string().nullable(),
+  oauthInProgress: z.boolean(),
+  authUrl: z.string().nullable(),
+  lastError: z.string().nullable(),
+  services: z.array(WorkspaceServiceStateSchema),
+});
+export type WorkspaceStatus = z.infer<typeof WorkspaceStatusSchema>;
+
+export const CliPluginSummarySchema = z.object({
+  name: z.string(),
+  enabled: z.boolean(),
+  version: z.string(),
+  source: z.string().optional(),
+  skillCount: z.number(),
+  mcpCount: z.number(),
+});
+export type CliPluginSummary = z.infer<typeof CliPluginSummarySchema>;
+
 export const ClientCommandSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('prompt'),
@@ -199,6 +240,42 @@ export const ClientCommandSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('retry_connect'),
   }),
+  z.object({
+    kind: z.literal('workspace_save_oauth_client'),
+    clientId: z.string().trim().min(1),
+    clientSecret: z.string().trim().min(1),
+  }),
+  z.object({
+    kind: z.literal('workspace_import_oauth_json'),
+    rawJson: z.string().min(2),
+  }),
+  z.object({
+    kind: z.literal('workspace_clear_oauth_client'),
+  }),
+  z.object({
+    kind: z.literal('workspace_connect'),
+    services: z.array(WorkspaceServiceIdSchema).min(1),
+  }),
+  z.object({
+    kind: z.literal('workspace_disconnect'),
+    service: WorkspaceServiceIdSchema.optional(),
+  }),
+  z.object({
+    kind: z.literal('workspace_test'),
+    service: WorkspaceServiceIdSchema,
+  }),
+  z.object({
+    kind: z.literal('plugins_refresh'),
+  }),
+  z.object({
+    kind: z.literal('plugin_toggle'),
+    name: z.string().trim().min(1),
+    enabled: z.boolean(),
+  }),
+  z.object({
+    kind: z.literal('plugin_install'),
+    target: z.string().trim().min(1),
+  }),
 ]);
 export type ClientCommand = z.infer<typeof ClientCommandSchema>;
 
@@ -221,6 +298,8 @@ export const ServerEventSchema = z.discriminatedUnion('kind', [
     canLogout: z.boolean(),
     contextUsage: ContextUsageSchema,
     quota: PlanQuotaSchema.nullable(),
+    workspace: WorkspaceStatusSchema.optional(),
+    cliPlugins: z.array(CliPluginSummarySchema).optional(),
   }),
   z.object({
     kind: z.literal('session_history'),
@@ -293,6 +372,19 @@ export const ServerEventSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('loops_updated'),
     loops: z.array(LoopJobSchema),
+  }),
+  z.object({
+    kind: z.literal('workspace_updated'),
+    workspace: WorkspaceStatusSchema,
+  }),
+  z.object({
+    kind: z.literal('workspace_oauth_open'),
+    url: z.string(),
+  }),
+  z.object({
+    kind: z.literal('plugins_updated'),
+    plugins: z.array(CliPluginSummarySchema),
+    busyMessage: z.string().optional(),
   }),
   z.object({
     kind: z.literal('loop_fired'),

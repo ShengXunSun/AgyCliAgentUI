@@ -4,8 +4,19 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
-import { ClientCommandSchema, type PlanQuota, type ServerEvent, type SessionSummary } from '@astra/shared';
+import {
+  ClientCommandSchema,
+  type CliPluginSummary,
+  type PlanQuota,
+  type ServerEvent,
+  type SessionSummary,
+} from '@astra/shared';
 import { AcpClient, type DetectedScheduleCall } from '../acp/client.js';
+import {
+  installAgyPlugin,
+  listAgyPlugins,
+  setAgyPluginEnabled,
+} from '../acp/plugins.js';
 import { deleteAgyConversation, fetchAgyPlanQuota } from '../acp/quota.js';
 import { SessionTitleStore } from '../acp/sessionTitles.js';
 import { logEvent } from '../logger.js';
@@ -14,13 +25,21 @@ import {
   createLoopsMcpHandler,
   normalizeTimezone,
 } from '../mcp/loopsMcp.js';
+import {
+  ASTRA_WORKSPACE_MCP_SERVER_NAME,
+  createWorkspaceMcpHandler,
+} from '../mcp/workspaceMcp.js';
 import { LoopRunner } from '../scheduler/loopRunner.js';
+import { GoogleWorkspaceApis } from '../workspace/googleApis.js';
+import { GoogleWorkspaceAuth } from '../workspace/googleAuth.js';
+import type { SecretBox } from '../workspace/secretBox.js';
 
 export interface BridgeServerOptions {
   readonly port: number;
   readonly cwd: string;
   readonly dataDir: string;
   readonly webDistDir?: string;
+  readonly secretBox?: SecretBox;
   readonly acpSpawner?: import('../acp/client.js').AcpSpawner;
 }
 
@@ -103,11 +122,27 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
   await titleStore.load();
   await loops.init();
 
+  const workspaceAuth = new GoogleWorkspaceAuth({
+    dataDir: options.dataDir,
+    secretBox: options.secretBox,
+    onChange: (workspace) => {
+      broadcast({ kind: 'workspace_updated', workspace });
+    },
+  });
+  await workspaceAuth.init();
+  const workspaceApis = new GoogleWorkspaceApis(workspaceAuth);
+
   const mcpToken = randomBytes(24).toString('hex');
   const handleLoopsMcp = createLoopsMcpHandler({
     loops,
     authToken: mcpToken,
-    version: '0.1.6',
+    version: '0.2.0',
+  });
+  const handleWorkspaceMcp = createWorkspaceMcpHandler({
+    auth: workspaceAuth,
+    apis: workspaceApis,
+    authToken: mcpToken,
+    version: '0.2.0',
   });
 
   const mirrorFallbackSchedule = async (call: DetectedScheduleCall): Promise<void> => {
@@ -135,12 +170,34 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
 
   let cachedQuota: PlanQuota | null = null;
   let quotaFetchInFlight: Promise<PlanQuota> | null = null;
+  let cachedPlugins: CliPluginSummary[] = [];
 
   const server = createServer(async (req, res) => {
-    const urlPath = (req.url ?? '/').split('?')[0] ?? '/';
+    const rawUrl = req.url ?? '/';
+    const urlPath = rawUrl.split('?')[0] ?? '/';
 
     if (urlPath === '/mcp') {
       await handleLoopsMcp(req, res);
+      return;
+    }
+
+    if (urlPath === '/mcp/workspace') {
+      await handleWorkspaceMcp(req, res);
+      return;
+    }
+
+    if (urlPath === '/api/oauth/google/callback' && req.method === 'GET') {
+      const parsedUrl = new URL(rawUrl, 'http://127.0.0.1');
+      const result = await workspaceAuth.handleOAuthCallback(parsedUrl.searchParams);
+      res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'text/html; charset=utf-8' });
+      const safeTitle = result.ok ? 'Connected to Astra Companion' : 'Google Sign-In Issue';
+      const safeMsg = result.message
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+      res.end(
+        `<!doctype html><html><head><meta charset="utf-8"><title>${safeTitle}</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#090c1b;color:#eef2ff;font-family:system-ui,-apple-system,sans-serif}.card{max-width:440px;padding:28px;border-radius:16px;background:#141a35;border:1px solid rgba(167,139,250,.35);text-align:center}h1{font-size:20px;margin:0 0 10px}p{font-size:14px;color:#c7d2fe;line-height:1.5;margin:0}</style></head><body><div class="card"><h1>${safeTitle}</h1><p>${safeMsg}</p><p style="margin-top:12px;opacity:.75">You can close this browser tab and return to Astra Companion.</p></div></body></html>`,
+      );
       return;
     }
 
@@ -250,6 +307,12 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
             url: `${url}/mcp`,
             headers: [{ name: 'Authorization', value: `Bearer ${mcpToken}` }],
           },
+          {
+            type: 'http',
+            name: ASTRA_WORKSPACE_MCP_SERVER_NAME,
+            url: `${url}/mcp/workspace`,
+            headers: [{ name: 'Authorization', value: `Bearer ${mcpToken}` }],
+          },
         ],
     onScheduleToolDetected: (call) => {
       void mirrorFallbackSchedule(call);
@@ -257,6 +320,14 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
     onEvent: broadcast,
   });
   acp = acpClient;
+
+  const refreshPlugins = async (): Promise<CliPluginSummary[]> => {
+    if (options.acpSpawner) return cachedPlugins;
+    const list = await listAgyPlugins(acpClient.getBinaryPath(), options.cwd);
+    cachedPlugins = list;
+    broadcast({ kind: 'plugins_updated', plugins: list });
+    return list;
+  };
 
   const refreshQuota = async (): Promise<PlanQuota> => {
     if (quotaFetchInFlight) return quotaFetchInFlight;
@@ -314,10 +385,18 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
 
     const sessions = await listTitledSessions();
     const snapshot = acpClient.getReadySnapshot([...loops.getAll()], cachedQuota);
-    send({ ...snapshot, sessions });
+    send({
+      ...snapshot,
+      sessions,
+      workspace: workspaceAuth.getStatus(),
+      cliPlugins: cachedPlugins,
+    });
     send({ kind: 'status', state: 'ready', message: 'Connected to agy acp' });
     if (!cachedQuota && !options.acpSpawner) {
       void refreshQuota();
+    }
+    if (cachedPlugins.length === 0 && !options.acpSpawner) {
+      void refreshPlugins();
     }
   };
 
@@ -476,6 +555,47 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
           case 'retry_connect':
             await acpClient.retryConnect();
             await emitReadyOrAuth();
+            break;
+          case 'workspace_save_oauth_client':
+            await workspaceAuth.saveOAuthClient(cmd.clientId, cmd.clientSecret);
+            break;
+          case 'workspace_import_oauth_json':
+            await workspaceAuth.importOAuthClientJson(cmd.rawJson);
+            break;
+          case 'workspace_clear_oauth_client':
+            await workspaceAuth.clearOAuthClient();
+            break;
+          case 'workspace_connect': {
+            const { authUrl } = workspaceAuth.startAuthorization(cmd.services, url);
+            ws.send(JSON.stringify({ kind: 'workspace_oauth_open', url: authUrl }));
+            break;
+          }
+          case 'workspace_disconnect':
+            await workspaceAuth.disconnect(cmd.service);
+            break;
+          case 'workspace_test':
+            await workspaceApis.testService(cmd.service);
+            break;
+          case 'plugins_refresh':
+            await refreshPlugins();
+            break;
+          case 'plugin_toggle':
+            broadcast({
+              kind: 'plugins_updated',
+              plugins: cachedPlugins,
+              busyMessage: `${cmd.enabled ? 'Enabling' : 'Disabling'} ${cmd.name}...`,
+            });
+            await setAgyPluginEnabled(acpClient.getBinaryPath(), cmd.name, cmd.enabled, options.cwd);
+            await refreshPlugins();
+            break;
+          case 'plugin_install':
+            broadcast({
+              kind: 'plugins_updated',
+              plugins: cachedPlugins,
+              busyMessage: `Installing ${cmd.target}...`,
+            });
+            await installAgyPlugin(acpClient.getBinaryPath(), cmd.target, options.cwd);
+            await refreshPlugins();
             break;
           default: {
             const _exhaustive: never = cmd;
