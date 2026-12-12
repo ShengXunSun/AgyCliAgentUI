@@ -1,4 +1,9 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import {
+  execFile,
+  execFileSync,
+  spawn,
+  type ChildProcessWithoutNullStreams,
+} from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import readline from 'node:readline';
@@ -15,6 +20,7 @@ import {
 import { logEvent } from '../logger.js';
 
 export interface AcpProcessLike {
+  readonly pid?: number;
   readonly stdin: NodeJS.WritableStream;
   readonly stdout: NodeJS.ReadableStream;
   readonly stderr: NodeJS.ReadableStream;
@@ -147,13 +153,15 @@ export class AcpClient {
   private contextSize: number | undefined;
   private turnQueue: Promise<void> = Promise.resolve();
   private capturingBuffer: string[] | null = null;
+  private stopping = false;
+  private procExited = false;
 
   public constructor(options: AcpClientOptions) {
     this.options = options;
   }
 
   public async start(): Promise<void> {
-    if (this.proc) return;
+    if (this.proc || this.stopping) return;
     const binary = resolveAgyBinary(this.options.binaryPath);
     const spawner = this.options.spawner ?? defaultSpawn;
 
@@ -165,6 +173,7 @@ export class AcpClient {
 
     const proc = spawner(binary, ['acp'], this.options.cwd);
     this.proc = proc;
+    this.procExited = false;
 
     const rl = readline.createInterface({ input: proc.stdout });
     rl.on('line', (line) => {
@@ -179,15 +188,21 @@ export class AcpClient {
     });
 
     proc.on('exit', (code) => {
+      this.procExited = true;
+      rl.close();
       logEvent('warn', 'acp_exit', { code });
       this.rejectAllPending(new Error(`agy acp exited with code ${String(code)}`));
-      this.proc = null;
-      this.activeSessionId = null;
-      this.options.onEvent({
-        kind: 'status',
-        state: 'error',
-        message: `agy acp exited (${String(code)})`,
-      });
+      if (this.proc === proc) {
+        this.proc = null;
+        this.activeSessionId = null;
+      }
+      if (!this.stopping) {
+        this.options.onEvent({
+          kind: 'status',
+          state: 'error',
+          message: `agy acp exited (${String(code)})`,
+        });
+      }
     });
 
     await this.rpc('initialize', {
@@ -196,9 +211,10 @@ export class AcpClient {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
       },
-      clientInfo: { name: 'astra-companion', version: '0.1.0' },
+      clientInfo: { name: 'astra-companion', version: '0.1.2' },
     });
 
+    if (this.stopping) return;
     await this.createNewSession();
   }
 
@@ -406,14 +422,85 @@ export class AcpClient {
   }
 
   public async stop(): Promise<void> {
-    if (!this.proc) return;
+    this.stopping = true;
+    const proc = this.proc;
     const sid = this.activeSessionId;
-    if (sid) {
-      await this.rpc('session/close', { sessionId: sid }, 2000).catch(() => undefined);
+    this.activeSessionId = null;
+
+    if (!proc) {
+      this.rejectAllPending(new Error('ACP client stopped'));
+      return;
     }
-    this.proc.kill();
+
+    if (sid && !this.procExited) {
+      await this.rpc('session/close', { sessionId: sid }, 400).catch(() => undefined);
+    }
+
+    this.proc = null;
+    this.rejectAllPending(new Error('ACP client stopped'));
+
+    try {
+      proc.stdin.end();
+    } catch {
+      // Ignore closed stdin
+    }
+
+    if (!this.procExited) {
+      try {
+        proc.kill();
+      } catch {
+        // Ignore kill error on already exited process
+      }
+    }
+
+    if (process.platform === 'win32' && typeof proc.pid === 'number' && !this.procExited) {
+      await new Promise<void>((resolveWait) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          resolveWait();
+        };
+        const timer = setTimeout(() => {
+          execFile(
+            'taskkill.exe',
+            ['/PID', String(proc.pid), '/T', '/F'],
+            { windowsHide: true },
+            () => finish(),
+          );
+        }, 250);
+        proc.on('exit', () => {
+          clearTimeout(timer);
+          finish();
+        });
+      });
+    }
+  }
+
+  public forceKillSync(): void {
+    this.stopping = true;
+    const proc = this.proc;
     this.proc = null;
     this.activeSessionId = null;
+    this.rejectAllPending(new Error('ACP client force stopped'));
+    if (!proc || this.procExited) return;
+
+    try {
+      proc.kill();
+    } catch {
+      // Ignore
+    }
+
+    if (process.platform === 'win32' && typeof proc.pid === 'number') {
+      try {
+        execFileSync('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+      } catch {
+        // Process already exited
+      }
+    }
   }
 
   private async runInteractiveTurn(text: string): Promise<void> {

@@ -4,6 +4,37 @@ import { startBridgeServer, type RunningBridge } from '@astra/server';
 
 let mainWindow: BrowserWindow | null = null;
 let bridge: RunningBridge | null = null;
+let shuttingDown = false;
+
+async function shutdownAndExit(exitCode: number): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+
+  const failsafe = setTimeout(() => {
+    bridge?.forceStopSync();
+    app.exit(exitCode);
+  }, 2500);
+  failsafe.unref();
+
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.destroy();
+    }
+    mainWindow = null;
+
+    const active = bridge;
+    bridge = null;
+    if (active) {
+      await active.close();
+    }
+  } catch (err) {
+    const message = err instanceof Error ? (err.stack ?? err.message) : String(err);
+    process.stderr.write(`Error during shutdown: ${message}\n`);
+  } finally {
+    clearTimeout(failsafe);
+    app.exit(exitCode);
+  }
+}
 
 async function createAppWindow(): Promise<void> {
   const appRoot = app.getAppPath();
@@ -18,6 +49,11 @@ async function createAppWindow(): Promise<void> {
     dataDir,
     webDistDir,
   });
+
+  if (shuttingDown) {
+    await bridge.close();
+    return;
+  }
 
   mainWindow = new BrowserWindow({
     width: 1240,
@@ -51,55 +87,73 @@ async function createAppWindow(): Promise<void> {
     }
   });
 
-  await mainWindow.loadURL(bridge.url);
-
   mainWindow.on('closed', () => {
     mainWindow = null;
+    void shutdownAndExit(0);
   });
+
+  await mainWindow.loadURL(bridge.url);
 }
 
-ipcMain.on('astra:minimize', () => {
-  mainWindow?.minimize();
-});
-
-ipcMain.on('astra:toggle-maximize', () => {
-  if (!mainWindow) return;
-  if (mainWindow.isMaximized()) {
-    mainWindow.unmaximize();
-  } else {
-    mainWindow.maximize();
-  }
-});
-
-ipcMain.on('astra:close', () => {
-  mainWindow?.close();
-});
-
-process.on('uncaughtException', (err) => {
-  process.stderr.write(`Fatal main process error: ${err.stack ?? err.message}\n`);
-  app.exit(1);
-});
-
-app.whenReady().then(() => {
-  createAppWindow().catch((err: unknown) => {
-    const message = err instanceof Error ? (err.stack ?? err.message) : String(err);
-    process.stderr.write(`Failed to open companion window: ${message}\n`);
-    app.exit(1);
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  app.exit(0);
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
   });
-});
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
-});
+  ipcMain.on('astra:minimize', () => {
+    mainWindow?.minimize();
+  });
 
-app.on('before-quit', async (event) => {
-  if (bridge) {
-    event.preventDefault();
-    const active = bridge;
-    bridge = null;
-    await active.close();
-    app.quit();
-  }
-});
+  ipcMain.on('astra:toggle-maximize', () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMaximized()) {
+      mainWindow.unmaximize();
+    } else {
+      mainWindow.maximize();
+    }
+  });
+
+  ipcMain.on('astra:close', () => {
+    mainWindow?.close();
+  });
+
+  process.on('uncaughtException', (err) => {
+    process.stderr.write(`Fatal main process error: ${err.stack ?? err.message}\n`);
+    void shutdownAndExit(1);
+  });
+
+  process.on('unhandledRejection', (reason) => {
+    process.stderr.write(`Unhandled rejection in main process: ${String(reason)}\n`);
+  });
+
+  process.on('exit', () => {
+    bridge?.forceStopSync();
+  });
+
+  process.on('SIGINT', () => void shutdownAndExit(0));
+  process.on('SIGTERM', () => void shutdownAndExit(0));
+
+  app.whenReady().then(() => {
+    createAppWindow().catch((err: unknown) => {
+      const message = err instanceof Error ? (err.stack ?? err.message) : String(err);
+      process.stderr.write(`Failed to open companion window: ${message}\n`);
+      void shutdownAndExit(1);
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    void shutdownAndExit(0);
+  });
+
+  app.on('before-quit', (event) => {
+    if (!shuttingDown) {
+      event.preventDefault();
+      void shutdownAndExit(0);
+    }
+  });
+}

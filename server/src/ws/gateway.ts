@@ -13,12 +13,14 @@ export interface BridgeServerOptions {
   readonly cwd: string;
   readonly dataDir: string;
   readonly webDistDir?: string;
+  readonly acpSpawner?: import('../acp/client.js').AcpSpawner;
 }
 
 export interface RunningBridge {
   readonly port: number;
   readonly url: string;
   close(): Promise<void>;
+  forceStopSync(): void;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -80,6 +82,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
 
   const acp = new AcpClient({
     cwd: options.cwd,
+    spawner: options.acpSpawner,
     onEvent: broadcast,
   });
 
@@ -300,15 +303,51 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
   const url = `http://127.0.0.1:${actualPort}`;
   logEvent('info', 'bridge_listening', { url });
 
+  let closed = false;
+
   return {
     port: actualPort,
     url,
     async close(): Promise<void> {
+      if (closed) return;
+      closed = true;
       loops.stopAll();
-      for (const ws of clients) ws.close();
+      for (const ws of clients) {
+        try {
+          ws.terminate();
+        } catch {
+          // Ignore already closed socket
+        }
+      }
+      clients.clear();
       wss.close();
-      await acp.stop();
-      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+      server.closeAllConnections();
+
+      await Promise.race([
+        Promise.allSettled([
+          acp.stop(),
+          new Promise<void>((resolveClose) => server.close(() => resolveClose())),
+        ]),
+        new Promise<void>((resolveTimeout) => {
+          const t = setTimeout(resolveTimeout, 1800);
+          t.unref();
+        }),
+      ]);
+      acp.forceKillSync();
+    },
+    forceStopSync(): void {
+      closed = true;
+      loops.stopAll();
+      for (const ws of clients) {
+        try {
+          ws.terminate();
+        } catch {
+          // Ignore
+        }
+      }
+      clients.clear();
+      server.closeAllConnections();
+      acp.forceKillSync();
     },
   };
 }
