@@ -94,15 +94,51 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
 
   await loops.init();
 
+  const emitReadyOrAuth = async (target?: WebSocket): Promise<void> => {
+    const send = (ev: ServerEvent) => {
+      if (target) {
+        if (target.readyState === WebSocket.OPEN) target.send(JSON.stringify(ev));
+      } else {
+        broadcast(ev);
+      }
+    };
+
+    if (acp.isMissingBinary()) {
+      send({
+        kind: 'setup_required',
+        reason: 'agy_not_found',
+        message:
+          'Antigravity CLI (agy) is not installed on this computer. Install it once, then click Check Again.',
+        downloadUrl: 'https://antigravity.google/download',
+      });
+      return;
+    }
+
+    if (acp.isAuthRequired()) {
+      send({
+        kind: 'auth_required',
+        authMethods: [...acp.getAuthMethods()],
+        message: acp.isAuthenticating()
+          ? 'Complete sign-in in the browser window that just opened...'
+          : 'Sign in with your own Google account or Gemini API key to start chatting.',
+        authenticating: acp.isAuthenticating(),
+      });
+      return;
+    }
+
+    const sessions = await acp.listSessions();
+    const snapshot = acp.getReadySnapshot([...loops.getAll()]);
+    send({ ...snapshot, sessions });
+    send({ kind: 'status', state: 'ready', message: 'Connected to agy acp' });
+  };
+
   const acpStartPromise = acp
     .start()
     .then(async () => {
-      const sessions = await acp.listSessions();
-      const snapshot = acp.getReadySnapshot([...loops.getAll()]);
-      broadcast({ ...snapshot, sessions });
-      broadcast({ kind: 'status', state: 'ready', message: 'Connected to agy acp' });
+      await emitReadyOrAuth();
     })
     .catch((err: unknown) => {
+      if (acp.isMissingBinary() || acp.isAuthRequired()) return;
       const message = err instanceof Error ? err.message : String(err);
       logEvent('error', 'acp_boot_failed', { message });
       broadcast({ kind: 'status', state: 'error', message });
@@ -203,11 +239,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
     });
 
     await acpStartPromise;
-    const sessions = await acp.listSessions();
-    const snapshot = acp.getReadySnapshot([...loops.getAll()]);
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ ...snapshot, sessions }));
-    }
+    await emitReadyOrAuth(ws);
 
     ws.on('message', async (raw) => {
       let json: unknown;
@@ -276,6 +308,17 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
             break;
           case 'loop_delete':
             await loops.remove(cmd.id);
+            break;
+          case 'authenticate':
+            await acp.authenticate(cmd.methodId, cmd.apiKey);
+            await emitReadyOrAuth();
+            break;
+          case 'logout':
+            await acp.logout();
+            break;
+          case 'retry_connect':
+            await acp.retryConnect();
+            await emitReadyOrAuth();
             break;
           default: {
             const _exhaustive: never = cmd;

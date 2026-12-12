@@ -11,6 +11,7 @@ export interface TweakPanelProps {
   readonly thoughtLevels: readonly ModelOption[];
   readonly sessions: readonly SessionSummary[];
   readonly sessionId: string;
+  readonly canLogout: boolean;
   onUpdate(patch: Partial<CompanionSettings>): void;
   onReset(): void;
   onUploadWallpaper(file: File): Promise<void>;
@@ -21,6 +22,7 @@ export interface TweakPanelProps {
   onSetThoughtLevel(level: string): void;
   onNewSession(): void;
   onLoadSession(sessionId: string): void;
+  onLogout(): void;
   onClose(): void;
 }
 
@@ -440,6 +442,11 @@ export function TweakPanel(props: TweakPanelProps) {
               <button type="button" className="btn-primary" onClick={props.onNewSession}>
                 New conversation
               </button>
+              {props.canLogout && (
+                <button type="button" className="btn-secondary" onClick={props.onLogout}>
+                  Sign out / Switch account
+                </button>
+              )}
             </div>
 
             <label className="field-label">Recent agy sessions</label>

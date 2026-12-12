@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { AuthGate } from './components/AuthGate.js';
 import { BackgroundLayer } from './components/BackgroundLayer.js';
 import { ChatTranscript, ComposerBar } from './components/ChatPanel.js';
 import { LoopsPanel } from './components/LoopsPanel.js';
@@ -167,6 +168,7 @@ export function App() {
           thoughtLevels={c.thoughtLevels}
           sessions={c.sessions}
           sessionId={c.sessionId}
+          canLogout={c.canLogout}
           onUpdate={c.updateSettings}
           onReset={c.resetSettings}
           onUploadWallpaper={c.uploadWallpaper}
@@ -177,6 +179,10 @@ export function App() {
           onSetThoughtLevel={c.setThoughtLevel}
           onNewSession={c.startNewSession}
           onLoadSession={c.loadSession}
+          onLogout={() => {
+            setTweaksOpen(false);
+            c.logout();
+          }}
           onClose={() => setTweaksOpen(false)}
         />
       )}
@@ -191,6 +197,13 @@ export function App() {
           onClose={() => setLoopsOpen(false)}
         />
       )}
+
+      <AuthGate
+        authPrompt={c.authPrompt}
+        setupPrompt={c.setupPrompt}
+        onAuthenticate={c.authenticate}
+        onRetryConnect={c.retryConnect}
+      />
     </div>
   );
 }

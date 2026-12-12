@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   DualChannelStreamParser,
+  type AuthMethod,
   type ModelOption,
   type PermissionOption,
   type PermissionRequest,
@@ -26,6 +27,7 @@ export interface AcpProcessLike {
   readonly stderr: NodeJS.ReadableStream;
   kill(): boolean;
   on(event: 'exit', listener: (code: number | null) => void): unknown;
+  on(event: 'error', listener: (err: NodeJS.ErrnoException) => void): unknown;
 }
 
 export type AcpSpawner = (binary: string, args: string[], cwd: string) => AcpProcessLike;
@@ -54,6 +56,22 @@ const JsonRpcEnvelopeSchema = z.object({
   result: z.unknown().optional(),
   error: z.object({ code: z.number().optional(), message: z.string() }).optional(),
 });
+
+class RpcError extends Error {
+  public readonly code: number | undefined;
+
+  public constructor(message: string, code?: number) {
+    super(message);
+    this.name = 'RpcError';
+    this.code = code;
+  }
+}
+
+function isAuthRequiredError(err: unknown): boolean {
+  if (err instanceof RpcError && err.code === -32000) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /auth(entication)?\s*required|not\s+authenticated|unauthenticated/i.test(msg);
+}
 
 interface PendingRpc {
   readonly resolve: (value: unknown) => void;
@@ -149,6 +167,11 @@ export class AcpClient {
   private thoughtLevels: ModelOption[] = [];
   private currentThoughtLevel = 'low';
   private capabilities = { gcalendar: false, gdrive: false, schedule: false };
+  private authMethods: AuthMethod[] = [];
+  private canLogout = false;
+  private authRequired = false;
+  private authenticating = false;
+  private missingBinary = false;
   private usedTokens: number | undefined;
   private contextSize: number | undefined;
   private turnQueue: Promise<void> = Promise.resolve();
@@ -162,6 +185,8 @@ export class AcpClient {
 
   public async start(): Promise<void> {
     if (this.proc || this.stopping) return;
+    this.missingBinary = false;
+    this.authRequired = false;
     const binary = resolveAgyBinary(this.options.binaryPath);
     const spawner = this.options.spawner ?? defaultSpawn;
 
@@ -180,6 +205,27 @@ export class AcpClient {
       this.handleLine(line);
     });
 
+    proc.on('error', (err: Error) => {
+      this.procExited = true;
+      rl.close();
+      this.rejectAllPending(err);
+      if (this.proc === proc) {
+        this.proc = null;
+        this.activeSessionId = null;
+      }
+      const errCode = 'code' in err ? (err as NodeJS.ErrnoException).code : undefined;
+      if (errCode === 'ENOENT') {
+        this.missingBinary = true;
+        this.options.onEvent({
+          kind: 'setup_required',
+          reason: 'agy_not_found',
+          message:
+            'Antigravity CLI (agy) is not installed on this computer. Install it once, then click Check Again.',
+          downloadUrl: 'https://antigravity.google/download',
+        });
+      }
+    });
+
     proc.stderr.on('data', (chunk: Buffer | string) => {
       const text = chunk.toString().trim();
       if (text.length > 0) {
@@ -196,7 +242,7 @@ export class AcpClient {
         this.proc = null;
         this.activeSessionId = null;
       }
-      if (!this.stopping) {
+      if (!this.stopping && !this.missingBinary) {
         this.options.onEvent({
           kind: 'status',
           state: 'error',
@@ -205,17 +251,112 @@ export class AcpClient {
       }
     });
 
-    await this.rpc('initialize', {
+    const initRaw = await this.rpc('initialize', {
       protocolVersion: 1,
       clientCapabilities: {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
       },
-      clientInfo: { name: 'astra-companion', version: '0.1.2' },
+      clientInfo: { name: 'astra-companion', version: '0.1.3' },
     });
 
+    this.parseInitializeCapabilities(initRaw);
+
     if (this.stopping) return;
-    await this.createNewSession();
+    try {
+      await this.createNewSession();
+    } catch (err) {
+      if (isAuthRequiredError(err)) {
+        this.authRequired = true;
+        this.options.onEvent({
+          kind: 'auth_required',
+          authMethods: this.authMethods,
+          message: 'Sign in with your own Google account or Gemini API key to start chatting.',
+          authenticating: false,
+        });
+        return;
+      }
+      throw err;
+    }
+  }
+
+  public isAuthRequired(): boolean {
+    return this.authRequired;
+  }
+
+  public isMissingBinary(): boolean {
+    return this.missingBinary;
+  }
+
+  public getAuthMethods(): readonly AuthMethod[] {
+    return this.authMethods;
+  }
+
+  public isAuthenticating(): boolean {
+    return this.authenticating;
+  }
+
+  public async authenticate(methodId: string, apiKey?: string): Promise<void> {
+    if (!this.proc) {
+      await this.start();
+      if (!this.proc) return;
+    }
+    this.authenticating = true;
+    this.options.onEvent({
+      kind: 'auth_required',
+      authMethods: this.authMethods,
+      message: 'Complete sign-in in the browser window that just opened...',
+      authenticating: true,
+    });
+
+    try {
+      const params: Record<string, unknown> = { methodId };
+      if (apiKey && apiKey.trim().length > 0) {
+        params._meta = { apiKey: apiKey.trim() };
+      }
+      await this.rpc('authenticate', params, 180_000);
+      this.authRequired = false;
+      this.authenticating = false;
+      await this.createNewSession();
+    } catch (err) {
+      this.authenticating = false;
+      this.authRequired = true;
+      const message = err instanceof Error ? err.message : String(err);
+      this.options.onEvent({
+        kind: 'auth_required',
+        authMethods: this.authMethods,
+        message: `Sign-in failed: ${message}`,
+        authenticating: false,
+      });
+      throw err;
+    }
+  }
+
+  public async logout(): Promise<void> {
+    if (!this.proc) return;
+    if (this.canLogout) {
+      await this.rpc('logout', {}, 15_000).catch((err: unknown) => {
+        logEvent('warn', 'acp_logout_failed', { error: String(err) });
+      });
+    }
+    this.activeSessionId = null;
+    this.authRequired = true;
+    this.authenticating = false;
+    this.options.onEvent({
+      kind: 'auth_required',
+      authMethods: this.authMethods,
+      message: 'Signed out. Sign in with a Google account or Gemini API key to continue.',
+      authenticating: false,
+    });
+  }
+
+  public async retryConnect(): Promise<void> {
+    this.stopping = false;
+    if (this.proc) {
+      await this.stop();
+      this.stopping = false;
+    }
+    await this.start();
   }
 
   public async createNewSession(): Promise<string> {
@@ -338,6 +479,7 @@ export class AcpClient {
       sessions: [],
       loops: loops as Extract<ServerEvent, { kind: 'session_ready' }>['loops'],
       capabilities: { ...this.capabilities },
+      canLogout: this.canLogout,
     };
   }
 
@@ -583,7 +725,7 @@ export class AcpClient {
       this.pending.delete(msg.id);
       clearTimeout(entry.timer);
       if (msg.error) {
-        entry.reject(new Error(msg.error.message));
+        entry.reject(new RpcError(msg.error.message, msg.error.code));
       } else {
         entry.resolve(msg.result);
       }
@@ -773,6 +915,37 @@ export class AcpClient {
   private writeRaw(payload: unknown): void {
     if (!this.proc) throw new Error('ACP process unavailable');
     this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+  }
+
+  private parseInitializeCapabilities(raw: unknown): void {
+    const rec = asRecord(raw);
+    const agentCaps = asRecord(rec?.agentCapabilities);
+    const authCaps = asRecord(agentCaps?.auth);
+    this.canLogout = authCaps !== null && authCaps.logout !== undefined && authCaps.logout !== null;
+
+    const rawMethods = Array.isArray(rec?.authMethods) ? rec.authMethods : [];
+    const methods: AuthMethod[] = [];
+    for (const item of rawMethods) {
+      const m = asRecord(item);
+      if (m && typeof m.id === 'string' && typeof m.name === 'string') {
+        if (m.type === 'terminal') continue;
+        methods.push({
+          id: m.id,
+          name: m.name,
+          description: typeof m.description === 'string' ? m.description : undefined,
+        });
+      }
+    }
+    this.authMethods =
+      methods.length > 0
+        ? methods
+        : [
+            {
+              id: 'oauth-personal',
+              name: 'Log in with Google',
+              description: 'Sign in with your Google account in your browser',
+            },
+          ];
   }
 
   private rejectAllPending(err: Error): void {

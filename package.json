@@ -1,6 +1,6 @@
 {
   "name": "astra-companion",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "author": "ShengXunSun",
   "private": true,
   "description": "Embodied Antigravity AI companion with reactive avatar, custom wallpaper stage, bibibobo voice synthesis, Google Calendar & Drive via agy acp, and persistent loop tasks.",

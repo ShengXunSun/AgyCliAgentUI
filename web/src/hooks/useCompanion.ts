@@ -16,6 +16,7 @@ import {
 import { BibiboboVoiceOutput } from '../audio/BibiboboVoiceOutput.js';
 import type { VoiceSettings } from '../audio/VoiceOutput.js';
 import type { AvatarTransformConfig } from '../avatar/AvatarAdapter.js';
+import type { AuthPromptState, SetupPromptState } from '../components/AuthGate.js';
 
 export interface ChatMessage {
   readonly id: string;
@@ -114,6 +115,9 @@ export interface CompanionController {
     readonly gdrive: boolean;
     readonly schedule: boolean;
   };
+  readonly canLogout: boolean;
+  readonly authPrompt: AuthPromptState | null;
+  readonly setupPrompt: SetupPromptState | null;
   readonly turnState: TurnState;
   readonly messages: readonly ChatMessage[];
   readonly subtitle: string;
@@ -140,6 +144,9 @@ export interface CompanionController {
   subscribeMouth(cb: (amount: number, vowel?: MouthVowel) => void): () => void;
   uploadWallpaper(file: File): Promise<void>;
   uploadAvatar(file: File): Promise<void>;
+  authenticate(methodId: string, apiKey?: string): void;
+  logout(): void;
+  retryConnect(): void;
 }
 
 export function useCompanion(): CompanionController {
@@ -158,6 +165,9 @@ export function useCompanion(): CompanionController {
     gdrive: false,
     schedule: false,
   });
+  const [canLogout, setCanLogout] = useState(false);
+  const [authPrompt, setAuthPrompt] = useState<AuthPromptState | null>(null);
+  const [setupPrompt, setSetupPrompt] = useState<SetupPromptState | null>(null);
   const [turnState, setTurnState] = useState<TurnState>(INITIAL_TURN_STATE);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [subtitle, setSubtitle] = useState('');
@@ -290,7 +300,29 @@ export function useCompanion(): CompanionController {
             setSessions(event.sessions);
             setLoops(event.loops);
             setCapabilities(event.capabilities);
+            setCanLogout(event.canLogout);
+            setAuthPrompt(null);
+            setSetupPrompt(null);
             setStatusMessage('Ready');
+            break;
+
+          case 'auth_required':
+            setAuthPrompt({
+              authMethods: event.authMethods,
+              message: event.message,
+              authenticating: event.authenticating,
+            });
+            setSetupPrompt(null);
+            setStatusMessage('Sign in required');
+            break;
+
+          case 'setup_required':
+            setSetupPrompt({
+              message: event.message,
+              downloadUrl: event.downloadUrl,
+            });
+            setAuthPrompt(null);
+            setStatusMessage('Antigravity CLI not found');
             break;
 
           case 'status':
@@ -558,6 +590,25 @@ export function useCompanion(): CompanionController {
     [updateSettings],
   );
 
+  const authenticate = useCallback(
+    (methodId: string, apiKey?: string) => {
+      sendCommand({ kind: 'authenticate', methodId, apiKey });
+    },
+    [sendCommand],
+  );
+
+  const logout = useCallback(() => {
+    voiceRef.current?.interrupt();
+    setMessages([]);
+    setSubtitle('');
+    setTurnState(INITIAL_TURN_STATE);
+    sendCommand({ kind: 'logout' });
+  }, [sendCommand]);
+
+  const retryConnect = useCallback(() => {
+    sendCommand({ kind: 'retry_connect' });
+  }, [sendCommand]);
+
   return {
     connected,
     statusMessage,
@@ -569,6 +620,9 @@ export function useCompanion(): CompanionController {
     thoughtLevels,
     sessions,
     capabilities,
+    canLogout,
+    authPrompt,
+    setupPrompt,
     turnState,
     messages,
     subtitle,
@@ -595,5 +649,8 @@ export function useCompanion(): CompanionController {
     subscribeMouth,
     uploadWallpaper,
     uploadAvatar,
+    authenticate,
+    logout,
+    retryConnect,
   };
 }

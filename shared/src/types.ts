@@ -29,6 +29,13 @@ export const ModelOptionSchema = z.object({
 });
 export type ModelOption = z.infer<typeof ModelOptionSchema>;
 
+export const AuthMethodSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().optional(),
+});
+export type AuthMethod = z.infer<typeof AuthMethodSchema>;
+
 export const SessionSummarySchema = z.object({
   sessionId: z.string(),
   title: z.string(),
@@ -119,6 +126,17 @@ export const ClientCommandSchema = z.discriminatedUnion('kind', [
     kind: z.literal('loop_delete'),
     id: z.string().min(1),
   }),
+  z.object({
+    kind: z.literal('authenticate'),
+    methodId: z.string().min(1),
+    apiKey: z.string().optional(),
+  }),
+  z.object({
+    kind: z.literal('logout'),
+  }),
+  z.object({
+    kind: z.literal('retry_connect'),
+  }),
 ]);
 export type ClientCommand = z.infer<typeof ClientCommandSchema>;
 
@@ -138,6 +156,19 @@ export const ServerEventSchema = z.discriminatedUnion('kind', [
       gdrive: z.boolean(),
       schedule: z.boolean(),
     }),
+    canLogout: z.boolean(),
+  }),
+  z.object({
+    kind: z.literal('auth_required'),
+    authMethods: z.array(AuthMethodSchema),
+    message: z.string(),
+    authenticating: z.boolean(),
+  }),
+  z.object({
+    kind: z.literal('setup_required'),
+    reason: z.literal('agy_not_found'),
+    message: z.string(),
+    downloadUrl: z.string(),
   }),
   z.object({
     kind: z.literal('text_delta'),

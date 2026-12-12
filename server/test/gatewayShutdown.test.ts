@@ -40,7 +40,7 @@ function createHangingMockAcp(): { proc: AcpProcessLike; killed: () => boolean }
       emitter.emit('exit', 0);
       return true;
     },
-    on(event, listener) {
+    on(event: 'exit' | 'error', listener: (...args: unknown[]) => void) {
       emitter.on(event, listener);
     },
   };
