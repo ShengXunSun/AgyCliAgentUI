@@ -112,7 +112,7 @@ export function deleteAgyConversation(binary: string, sessionId: string, cwd: st
   return new Promise((resolveDel) => {
     execFile(
       binary,
-      ['conversations', 'clean', sessionId, '--yes'],
+      ['conversations', 'clean', '--yes', sessionId],
       { cwd, windowsHide: true, timeout: 15_000 },
       (err) => {
         if (err) {

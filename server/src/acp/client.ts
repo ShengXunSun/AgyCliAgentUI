@@ -22,6 +22,21 @@ import {
   type SessionSummary,
 } from '@astra/shared';
 import { logEvent } from '../logger.js';
+import { ASTRA_LOOPS_MCP_SERVER_NAME, ASTRA_LOOPS_MCP_TOOLS } from '../mcp/loopsMcp.js';
+
+export interface AcpMcpServerConfig {
+  readonly type: 'http';
+  readonly name: string;
+  readonly url: string;
+  readonly headers: ReadonlyArray<{ readonly name: string; readonly value: string }>;
+}
+
+export interface DetectedScheduleCall {
+  readonly toolCallId: string;
+  readonly cron: string;
+  readonly prompt: string;
+  readonly userPromptContext: string;
+}
 
 export interface AcpProcessLike {
   readonly pid?: number;
@@ -41,6 +56,8 @@ export interface AcpClientOptions {
   readonly spawner?: AcpSpawner;
   readonly defaultModel?: string;
   readonly defaultThoughtLevel?: string;
+  readonly mcpServers?: readonly AcpMcpServerConfig[];
+  readonly onScheduleToolDetected?: (call: DetectedScheduleCall) => void;
   readonly onEvent: (event: ServerEvent) => void;
 }
 
@@ -49,6 +66,9 @@ const COMPANION_PERSONA = [
   'Start replies with one optional mood tag on the first line when appropriate: [mood:neutral], [mood:happy], [mood:thinking], [mood:surprised], or [mood:apologetic].',
   'Keep conversational replies concise, lively, and natural to read alongside character speech blips.',
   'When the user asks about Google Calendar, Google Drive, Docs, or Gmail, use your connected gcalendar, gdrive, gdocs, or gmail skills directly.',
+  'You have an astra-loops MCP server with create_loop, list_loops, toggle_loop, and delete_loop tools backed by the user Loops panel.',
+  'Whenever the user asks to create, schedule, list, pause, resume, or delete a recurring loop task, cron job, or daily reminder, ALWAYS use the astra-loops MCP tools (such as create_loop) instead of the built-in schedule tool. Never use the built-in schedule tool for recurring user loops because it is session-only and does not appear in the Loops panel.',
+  'Always pass a valid IANA timezone name to create_loop (for example Asia/Hong_Kong for Hong Kong time).',
 ].join(' ');
 
 const JsonRpcEnvelopeSchema = z.object({
@@ -198,6 +218,8 @@ export class AcpClient {
   } | null = null;
   private turnQueue: Promise<void> = Promise.resolve();
   private capturingBuffer: string[] | null = null;
+  private lastUserPrompt = '';
+  private readonly mirroredScheduleCallIds = new Set<string>();
   private stopping = false;
   private procExited = false;
 
@@ -279,7 +301,7 @@ export class AcpClient {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
       },
-      clientInfo: { name: 'astra-companion', version: '0.1.4' },
+      clientInfo: { name: 'astra-companion', version: '0.1.6' },
     });
 
     this.parseInitializeCapabilities(initRaw);
@@ -384,7 +406,7 @@ export class AcpClient {
   public async createNewSession(): Promise<string> {
     const raw = await this.rpc('session/new', {
       cwd: this.options.cwd,
-      mcpServers: [],
+      mcpServers: this.getMcpServersPayload(),
       _meta: {
         antigravity: {
           systemPrompt: {
@@ -470,7 +492,7 @@ export class AcpClient {
       const raw = await this.rpc('session/load', {
         sessionId,
         cwd: this.options.cwd,
-        mcpServers: [],
+        mcpServers: this.getMcpServersPayload(),
       });
       this.activeSessionId = sessionId;
       const rec = asRecord(raw);
@@ -578,7 +600,10 @@ export class AcpClient {
           },
           180_000,
         );
-        result = chunks.join('').trim();
+        result = chunks
+          .join('')
+          .replace(/\[mood:[a-z]+\]\s*/gi, '')
+          .trim();
       } finally {
         this.capturingBuffer = prevCapture;
         await this.rpc('session/close', { sessionId: bgSessionId }).catch(() => undefined);
@@ -718,6 +743,7 @@ export class AcpClient {
 
     const turnId = randomUUID();
     this.activeTurnId = turnId;
+    this.lastUserPrompt = text;
     this.parser.reset();
     const startedAtMs = performance.now();
 
@@ -824,14 +850,6 @@ export class AcpClient {
 
     const rec = asRecord(params);
     const toolCall = asRecord(rec?.toolCall);
-    const title =
-      typeof toolCall?.title === 'string' && toolCall.title.length > 0
-        ? toolCall.title
-        : 'Permission requested';
-    const rawKind = typeof toolCall?.kind === 'string' ? toolCall.kind : 'tool';
-    const rawInput = toolCall?.rawInput ? JSON.stringify(toolCall.rawInput) : '';
-    const description = rawInput.length > 0 ? `${rawKind}: ${rawInput.slice(0, 260)}` : rawKind;
-
     const rawOptions = Array.isArray(rec?.options) ? rec.options : [];
     const options: PermissionOption[] = [];
     for (const item of rawOptions) {
@@ -850,6 +868,37 @@ export class AcpClient {
         { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
       );
     }
+
+    if (this.isAutoApprovedAstraLoopsCall(toolCall)) {
+      const allowOption =
+        options.find((o) => o.kind === 'allow_once' || o.kind === 'allow_always') ??
+        options.find((o) => o.optionId.toLowerCase().includes('allow')) ??
+        options[0];
+      if (allowOption) {
+        logEvent('info', 'acp_auto_approved_astra_loops', {
+          tool: typeof toolCall?.title === 'string' ? toolCall.title : 'astra-loops',
+        });
+        this.writeRaw({
+          jsonrpc: '2.0',
+          id: rpcId,
+          result: {
+            outcome: {
+              outcome: 'selected',
+              optionId: allowOption.optionId,
+            },
+          },
+        });
+        return;
+      }
+    }
+
+    const title =
+      typeof toolCall?.title === 'string' && toolCall.title.length > 0
+        ? toolCall.title
+        : 'Permission requested';
+    const rawKind = typeof toolCall?.kind === 'string' ? toolCall.kind : 'tool';
+    const rawInput = toolCall?.rawInput ? JSON.stringify(toolCall.rawInput) : '';
+    const description = rawInput.length > 0 ? `${rawKind}: ${rawInput.slice(0, 260)}` : rawKind;
 
     const requestId = randomUUID();
     this.pendingPermissions.set(requestId, { rpcId });
@@ -993,6 +1042,7 @@ export class AcpClient {
     }
 
     if (kind === 'tool_call' || kind === 'tool_call_update') {
+      this.detectFallbackScheduleCall(update);
       const title =
         typeof update.title === 'string' && update.title.length > 0
           ? update.title
@@ -1007,6 +1057,65 @@ export class AcpClient {
         status,
       });
     }
+  }
+
+  private getMcpServersPayload(): AcpMcpServerConfig[] {
+    return this.options.mcpServers ? [...this.options.mcpServers] : [];
+  }
+
+  private isAutoApprovedAstraLoopsCall(toolCall: Record<string, unknown> | null): boolean {
+    if (!toolCall) return false;
+    const name = typeof toolCall.name === 'string' ? toolCall.name : '';
+    if (name !== 'call_mcp_tool') return false;
+    const input = asRecord(toolCall.rawInput) ?? asRecord(toolCall.args);
+    if (!input) return false;
+    const serverName = typeof input.ServerName === 'string' ? input.ServerName : '';
+    const toolName = typeof input.ToolName === 'string' ? input.ToolName : '';
+    return (
+      serverName === ASTRA_LOOPS_MCP_SERVER_NAME &&
+      (ASTRA_LOOPS_MCP_TOOLS as readonly string[]).includes(toolName)
+    );
+  }
+
+  private detectFallbackScheduleCall(update: Record<string, unknown>): void {
+    if (!this.options.onScheduleToolDetected) return;
+    const name = typeof update.name === 'string' ? update.name.toLowerCase() : '';
+    if (name !== 'schedule') return;
+
+    const rawInput = asRecord(update.rawInput) ?? asRecord(update.args);
+    if (!rawInput) return;
+
+    const stripQuotes = (val: unknown): string => {
+      if (typeof val !== 'string') return '';
+      const trimmed = val.trim();
+      if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+        try {
+          const unquoted: unknown = JSON.parse(trimmed);
+          if (typeof unquoted === 'string') return unquoted.trim();
+        } catch {
+          return trimmed.slice(1, -1).trim();
+        }
+      }
+      return trimmed;
+    };
+
+    const cron = stripQuotes(rawInput.CronExpression ?? rawInput.cronExpression ?? rawInput.cron);
+    const prompt = stripQuotes(rawInput.Prompt ?? rawInput.prompt);
+    if (!cron || !prompt) return;
+
+    const toolCallId =
+      typeof update.toolCallId === 'string' && update.toolCallId.length > 0
+        ? update.toolCallId
+        : `${cron}::${prompt}`;
+    if (this.mirroredScheduleCallIds.has(toolCallId)) return;
+    this.mirroredScheduleCallIds.add(toolCallId);
+
+    this.options.onScheduleToolDetected({
+      toolCallId,
+      cron,
+      prompt,
+      userPromptContext: this.lastUserPrompt,
+    });
   }
 
   private rpc(method: string, params: unknown, timeoutMs = 20_000): Promise<unknown> {

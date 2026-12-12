@@ -118,6 +118,7 @@ export const LoopJobSchema = z.object({
   lastRunAt: z.string().nullable(),
   lastStatus: z.enum(['never', 'running', 'ok', 'error']),
   lastSummary: z.string(),
+  nextRunAt: z.string().nullable().optional(),
 });
 export type LoopJob = z.infer<typeof LoopJobSchema>;
 

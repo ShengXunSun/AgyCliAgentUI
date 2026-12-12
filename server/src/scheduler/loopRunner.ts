@@ -33,7 +33,18 @@ export class LoopRunner {
   }
 
   public getAll(): readonly LoopJob[] {
-    return this.jobs;
+    return this.jobs.map((job) => this.withNextRun(job));
+  }
+
+  public findMatching(cron: string, prompt: string): LoopJob | undefined {
+    const normCron = cron.trim().replace(/\s+/g, ' ');
+    const normPrompt = prompt.trim().toLowerCase();
+    const match = this.jobs.find(
+      (job) =>
+        job.cron.trim().replace(/\s+/g, ' ') === normCron &&
+        job.prompt.trim().toLowerCase() === normPrompt,
+    );
+    return match ? this.withNextRun(match) : undefined;
   }
 
   public async create(input: LoopCreateInput): Promise<LoopJob> {
@@ -57,27 +68,35 @@ export class LoopRunner {
     await this.store.save(this.jobs);
     this.armCron(job);
     this.emitList();
-    return job;
+    return this.withNextRun(job);
   }
 
-  public async toggle(id: string, enabled: boolean): Promise<void> {
-    const next = this.jobs.map((job) => (job.id === id ? { ...job, enabled } : job));
+  public async toggle(idOrName: string, enabled: boolean): Promise<LoopJob | null> {
+    const target = this.findByIdOrName(idOrName);
+    if (!target) return null;
+
+    const next = this.jobs.map((job) => (job.id === target.id ? { ...job, enabled } : job));
     this.jobs = next;
     await this.store.save(this.jobs);
 
-    this.disarmCron(id);
-    const updated = this.jobs.find((j) => j.id === id);
+    this.disarmCron(target.id);
+    const updated = this.jobs.find((j) => j.id === target.id);
     if (updated && updated.enabled) {
       this.armCron(updated);
     }
     this.emitList();
+    return updated ? this.withNextRun(updated) : null;
   }
 
-  public async remove(id: string): Promise<void> {
-    this.disarmCron(id);
-    this.jobs = this.jobs.filter((job) => job.id !== id);
+  public async remove(idOrName: string): Promise<LoopJob | null> {
+    const target = this.findByIdOrName(idOrName);
+    if (!target) return null;
+
+    this.disarmCron(target.id);
+    this.jobs = this.jobs.filter((job) => job.id !== target.id);
     await this.store.save(this.jobs);
     this.emitList();
+    return target;
   }
 
   public async runNow(id: string): Promise<void> {
@@ -91,6 +110,33 @@ export class LoopRunner {
       timer.stop();
     }
     this.timers.clear();
+  }
+
+  private findByIdOrName(idOrName: string): LoopJob | undefined {
+    const trimmed = idOrName.trim();
+    const byId = this.jobs.find((job) => job.id === trimmed);
+    if (byId) return byId;
+    const lower = trimmed.toLowerCase();
+    return this.jobs.find((job) => job.name.trim().toLowerCase() === lower);
+  }
+
+  private withNextRun(job: LoopJob): LoopJob {
+    if (!job.enabled) {
+      return { ...job, nextRunAt: null };
+    }
+    const activeTimer = this.timers.get(job.id);
+    if (activeTimer) {
+      const next = activeTimer.nextRun();
+      return { ...job, nextRunAt: next ? next.toISOString() : null };
+    }
+    try {
+      const probe = new Cron(job.cron, { timezone: job.timezone, paused: true });
+      const next = probe.nextRun();
+      probe.stop();
+      return { ...job, nextRunAt: next ? next.toISOString() : null };
+    } catch {
+      return { ...job, nextRunAt: null };
+    }
   }
 
   private armCron(job: LoopJob): void {
@@ -162,7 +208,7 @@ export class LoopRunner {
   private emitList(): void {
     this.onEvent({
       kind: 'loops_updated',
-      loops: [...this.jobs],
+      loops: [...this.getAll()],
     });
   }
 }

@@ -1,13 +1,19 @@
+import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 import { ClientCommandSchema, type PlanQuota, type ServerEvent, type SessionSummary } from '@astra/shared';
-import { AcpClient } from '../acp/client.js';
+import { AcpClient, type DetectedScheduleCall } from '../acp/client.js';
 import { deleteAgyConversation, fetchAgyPlanQuota } from '../acp/quota.js';
 import { SessionTitleStore } from '../acp/sessionTitles.js';
 import { logEvent } from '../logger.js';
+import {
+  ASTRA_LOOPS_MCP_SERVER_NAME,
+  createLoopsMcpHandler,
+  normalizeTimezone,
+} from '../mcp/loopsMcp.js';
 import { LoopRunner } from '../scheduler/loopRunner.js';
 
 export interface BridgeServerOptions {
@@ -82,103 +88,61 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
     }
   };
 
-  const acp = new AcpClient({
-    cwd: options.cwd,
-    spawner: options.acpSpawner,
-    onEvent: broadcast,
-  });
+  let acp: AcpClient | null = null;
 
   const loops = new LoopRunner({
     dataDir: options.dataDir,
-    executePrompt: (promptText) => acp.runSerializedBackgroundPrompt(promptText),
+    executePrompt: (promptText) => {
+      if (!acp) return Promise.reject(new Error('ACP client not initialized'));
+      return acp.runSerializedBackgroundPrompt(promptText);
+    },
     onEvent: broadcast,
   });
 
   const titleStore = new SessionTitleStore(options.dataDir);
   await titleStore.load();
+  await loops.init();
+
+  const mcpToken = randomBytes(24).toString('hex');
+  const handleLoopsMcp = createLoopsMcpHandler({
+    loops,
+    authToken: mcpToken,
+    version: '0.1.6',
+  });
+
+  const mirrorFallbackSchedule = async (call: DetectedScheduleCall): Promise<void> => {
+    const existing = loops.findMatching(call.cron, call.prompt);
+    if (existing) return;
+    const timezone = normalizeTimezone(undefined, `${call.userPromptContext} ${call.prompt}`);
+    const compactName = call.prompt.replace(/\s+/g, ' ').trim().slice(0, 48) || 'Scheduled Loop';
+    try {
+      await loops.create({
+        name: compactName,
+        cron: call.cron,
+        timezone,
+        prompt: call.prompt,
+        announceAudio: true,
+      });
+      logEvent('info', 'loop_mirrored_from_schedule_tool', {
+        cron: call.cron,
+        timezone,
+        name: compactName,
+      });
+    } catch (err) {
+      logEvent('warn', 'loop_mirror_failed', { cron: call.cron, error: String(err) });
+    }
+  };
 
   let cachedQuota: PlanQuota | null = null;
   let quotaFetchInFlight: Promise<PlanQuota> | null = null;
 
-  const refreshQuota = async (): Promise<PlanQuota> => {
-    if (quotaFetchInFlight) return quotaFetchInFlight;
-    quotaFetchInFlight = fetchAgyPlanQuota(acp.getBinaryPath(), options.cwd)
-      .then((q) => {
-        cachedQuota = q;
-        broadcast({ kind: 'quota_updated', quota: q });
-        return q;
-      })
-      .finally(() => {
-        quotaFetchInFlight = null;
-      });
-    return quotaFetchInFlight;
-  };
-
-  const listTitledSessions = async (): Promise<SessionSummary[]> => {
-    const list = await acp.listSessions();
-    return list.map((s) => ({
-      ...s,
-      title: titleStore.get(s.sessionId) ?? s.title,
-    }));
-  };
-
-  await loops.init();
-
-  const emitReadyOrAuth = async (target?: WebSocket): Promise<void> => {
-    const send = (ev: ServerEvent) => {
-      if (target) {
-        if (target.readyState === WebSocket.OPEN) target.send(JSON.stringify(ev));
-      } else {
-        broadcast(ev);
-      }
-    };
-
-    if (acp.isMissingBinary()) {
-      send({
-        kind: 'setup_required',
-        reason: 'agy_not_found',
-        message:
-          'Antigravity CLI (agy) is not installed on this computer. Install it once, then click Check Again.',
-        downloadUrl: 'https://antigravity.google/download',
-      });
-      return;
-    }
-
-    if (acp.isAuthRequired()) {
-      send({
-        kind: 'auth_required',
-        authMethods: [...acp.getAuthMethods()],
-        message: acp.isAuthenticating()
-          ? 'Complete sign-in in the browser window that just opened...'
-          : 'Sign in with your own Google account or Gemini API key to start chatting.',
-        authenticating: acp.isAuthenticating(),
-      });
-      return;
-    }
-
-    const sessions = await listTitledSessions();
-    const snapshot = acp.getReadySnapshot([...loops.getAll()], cachedQuota);
-    send({ ...snapshot, sessions });
-    send({ kind: 'status', state: 'ready', message: 'Connected to agy acp' });
-    if (!cachedQuota && !options.acpSpawner) {
-      void refreshQuota();
-    }
-  };
-
-  const acpStartPromise = acp
-    .start()
-    .then(async () => {
-      await emitReadyOrAuth();
-    })
-    .catch((err: unknown) => {
-      if (acp.isMissingBinary() || acp.isAuthRequired()) return;
-      const message = err instanceof Error ? err.message : String(err);
-      logEvent('error', 'acp_boot_failed', { message });
-      broadcast({ kind: 'status', state: 'error', message });
-    });
-
   const server = createServer(async (req, res) => {
     const urlPath = (req.url ?? '/').split('?')[0] ?? '/';
+
+    if (urlPath === '/mcp') {
+      await handleLoopsMcp(req, res);
+      return;
+    }
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
@@ -264,6 +228,111 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
     res.end('Not found');
   });
 
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen(options.port, '127.0.0.1', () => resolveListen());
+  });
+
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr !== null ? addr.port : options.port;
+  const url = `http://127.0.0.1:${actualPort}`;
+  logEvent('info', 'bridge_listening', { url });
+
+  const acpClient = new AcpClient({
+    cwd: options.cwd,
+    spawner: options.acpSpawner,
+    mcpServers: options.acpSpawner
+      ? []
+      : [
+          {
+            type: 'http',
+            name: ASTRA_LOOPS_MCP_SERVER_NAME,
+            url: `${url}/mcp`,
+            headers: [{ name: 'Authorization', value: `Bearer ${mcpToken}` }],
+          },
+        ],
+    onScheduleToolDetected: (call) => {
+      void mirrorFallbackSchedule(call);
+    },
+    onEvent: broadcast,
+  });
+  acp = acpClient;
+
+  const refreshQuota = async (): Promise<PlanQuota> => {
+    if (quotaFetchInFlight) return quotaFetchInFlight;
+    quotaFetchInFlight = fetchAgyPlanQuota(acpClient.getBinaryPath(), options.cwd)
+      .then((q) => {
+        cachedQuota = q;
+        broadcast({ kind: 'quota_updated', quota: q });
+        return q;
+      })
+      .finally(() => {
+        quotaFetchInFlight = null;
+      });
+    return quotaFetchInFlight;
+  };
+
+  const listTitledSessions = async (): Promise<SessionSummary[]> => {
+    const list = await acpClient.listSessions();
+    return list.map((s) => ({
+      ...s,
+      title: titleStore.get(s.sessionId) ?? s.title,
+    }));
+  };
+
+  const emitReadyOrAuth = async (target?: WebSocket): Promise<void> => {
+    const send = (ev: ServerEvent) => {
+      if (target) {
+        if (target.readyState === WebSocket.OPEN) target.send(JSON.stringify(ev));
+      } else {
+        broadcast(ev);
+      }
+    };
+
+    if (acpClient.isMissingBinary()) {
+      send({
+        kind: 'setup_required',
+        reason: 'agy_not_found',
+        message:
+          'Antigravity CLI (agy) is not installed on this computer. Install it once, then click Check Again.',
+        downloadUrl: 'https://antigravity.google/download',
+      });
+      return;
+    }
+
+    if (acpClient.isAuthRequired()) {
+      send({
+        kind: 'auth_required',
+        authMethods: [...acpClient.getAuthMethods()],
+        message: acpClient.isAuthenticating()
+          ? 'Complete sign-in in the browser window that just opened...'
+          : 'Sign in with your own Google account or Gemini API key to start chatting.',
+        authenticating: acpClient.isAuthenticating(),
+      });
+      return;
+    }
+
+    const sessions = await listTitledSessions();
+    const snapshot = acpClient.getReadySnapshot([...loops.getAll()], cachedQuota);
+    send({ ...snapshot, sessions });
+    send({ kind: 'status', state: 'ready', message: 'Connected to agy acp' });
+    if (!cachedQuota && !options.acpSpawner) {
+      void refreshQuota();
+    }
+  };
+
+  const acpStartPromise = acpClient
+    .start()
+    .then(async () => {
+      await emitReadyOrAuth();
+    })
+    .catch((err: unknown) => {
+      if (acpClient.isMissingBinary() || acpClient.isAuthRequired()) return;
+      const message = err instanceof Error ? err.message : String(err);
+      logEvent('error', 'acp_boot_failed', { message });
+      broadcast({ kind: 'status', state: 'error', message });
+    });
+
   const wss = new WebSocketServer({ server, path: '/ws' });
   wss.on('connection', async (ws) => {
     clients.add(ws);
@@ -298,10 +367,10 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
       try {
         switch (cmd.kind) {
           case 'prompt':
-            await acp.prompt(cmd.text);
+            await acpClient.prompt(cmd.text);
             broadcast({
               kind: 'sessions_updated',
-              sessionId: acp.getActiveSessionId() ?? '',
+              sessionId: acpClient.getActiveSessionId() ?? '',
               sessions: await listTitledSessions(),
             });
             if (!options.acpSpawner) {
@@ -309,34 +378,34 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
             }
             break;
           case 'cancel':
-            await acp.cancel();
+            await acpClient.cancel();
             break;
           case 'permission_response':
-            acp.respondToPermission(cmd.requestId, cmd.optionId);
+            acpClient.respondToPermission(cmd.requestId, cmd.optionId);
             break;
           case 'set_model': {
-            await acp.setModel(cmd.model);
+            await acpClient.setModel(cmd.model);
             const sList = await listTitledSessions();
-            broadcast({ ...acp.getReadySnapshot([...loops.getAll()], cachedQuota), sessions: sList });
+            broadcast({ ...acpClient.getReadySnapshot([...loops.getAll()], cachedQuota), sessions: sList });
             break;
           }
           case 'set_thought_level': {
-            await acp.setThoughtLevel(cmd.thoughtLevel);
+            await acpClient.setThoughtLevel(cmd.thoughtLevel);
             const sList = await listTitledSessions();
-            broadcast({ ...acp.getReadySnapshot([...loops.getAll()], cachedQuota), sessions: sList });
+            broadcast({ ...acpClient.getReadySnapshot([...loops.getAll()], cachedQuota), sessions: sList });
             break;
           }
           case 'session_new': {
-            await acp.createNewSession();
+            await acpClient.createNewSession();
             const sList = await listTitledSessions();
-            broadcast({ ...acp.getReadySnapshot([...loops.getAll()], cachedQuota), sessions: sList });
+            broadcast({ ...acpClient.getReadySnapshot([...loops.getAll()], cachedQuota), sessions: sList });
             break;
           }
           case 'session_load': {
-            const loaded = await acp.loadSession(cmd.sessionId);
+            const loaded = await acpClient.loadSession(cmd.sessionId);
             const sList = await listTitledSessions();
             const displayTitle = titleStore.get(cmd.sessionId) ?? loaded.title;
-            broadcast({ ...acp.getReadySnapshot([...loops.getAll()], cachedQuota), sessions: sList });
+            broadcast({ ...acpClient.getReadySnapshot([...loops.getAll()], cachedQuota), sessions: sList });
             broadcast({
               kind: 'session_history',
               sessionId: cmd.sessionId,
@@ -351,32 +420,32 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
             const sList = await listTitledSessions();
             broadcast({
               kind: 'sessions_updated',
-              sessionId: acp.getActiveSessionId() ?? '',
+              sessionId: acpClient.getActiveSessionId() ?? '',
               sessions: sList,
             });
             break;
           }
           case 'session_delete': {
-            const isDeletingActive = acp.getActiveSessionId() === cmd.sessionId;
+            const isDeletingActive = acpClient.getActiveSessionId() === cmd.sessionId;
             if (isDeletingActive) {
-              await acp.createNewSession();
+              await acpClient.createNewSession();
             }
-            await deleteAgyConversation(acp.getBinaryPath(), cmd.sessionId, options.cwd);
+            await deleteAgyConversation(acpClient.getBinaryPath(), cmd.sessionId, options.cwd);
             await titleStore.remove(cmd.sessionId);
             const sList = await listTitledSessions();
             if (isDeletingActive) {
-              broadcast({ ...acp.getReadySnapshot([...loops.getAll()], cachedQuota), sessions: sList });
+              broadcast({ ...acpClient.getReadySnapshot([...loops.getAll()], cachedQuota), sessions: sList });
               broadcast({
                 kind: 'session_history',
-                sessionId: acp.getActiveSessionId() ?? '',
+                sessionId: acpClient.getActiveSessionId() ?? '',
                 title: 'New conversation',
                 messages: [],
-                contextUsage: acp.getContextUsage(),
+                contextUsage: acpClient.getContextUsage(),
               });
             } else {
               broadcast({
                 kind: 'sessions_updated',
-                sessionId: acp.getActiveSessionId() ?? '',
+                sessionId: acpClient.getActiveSessionId() ?? '',
                 sessions: sList,
               });
             }
@@ -398,14 +467,14 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
             await loops.remove(cmd.id);
             break;
           case 'authenticate':
-            await acp.authenticate(cmd.methodId, cmd.apiKey);
+            await acpClient.authenticate(cmd.methodId, cmd.apiKey);
             await emitReadyOrAuth();
             break;
           case 'logout':
-            await acp.logout();
+            await acpClient.logout();
             break;
           case 'retry_connect':
-            await acp.retryConnect();
+            await acpClient.retryConnect();
             await emitReadyOrAuth();
             break;
           default: {
@@ -423,16 +492,6 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
       }
     });
   });
-
-  await new Promise<void>((resolveListen, rejectListen) => {
-    server.once('error', rejectListen);
-    server.listen(options.port, '127.0.0.1', () => resolveListen());
-  });
-
-  const addr = server.address();
-  const actualPort = typeof addr === 'object' && addr !== null ? addr.port : options.port;
-  const url = `http://127.0.0.1:${actualPort}`;
-  logEvent('info', 'bridge_listening', { url });
 
   let closed = false;
 
@@ -456,7 +515,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
 
       await Promise.race([
         Promise.allSettled([
-          acp.stop(),
+          acpClient.stop(),
           new Promise<void>((resolveClose) => server.close(() => resolveClose())),
         ]),
         new Promise<void>((resolveTimeout) => {
@@ -464,7 +523,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
           t.unref();
         }),
       ]);
-      acp.forceKillSync();
+      acpClient.forceKillSync();
     },
     forceStopSync(): void {
       closed = true;
@@ -478,7 +537,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<R
       }
       clients.clear();
       server.closeAllConnections();
-      acp.forceKillSync();
+      acpClient.forceKillSync();
     },
   };
 }

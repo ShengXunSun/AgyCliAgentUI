@@ -12,6 +12,23 @@ export interface LoopsPanelProps {
 
 const DEFAULT_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 
+function formatNextRun(iso: string | null | undefined, timezone: string): string | null {
+  if (!iso) return null;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      timeZone: timezone,
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(date);
+  } catch {
+    return date.toLocaleString();
+  }
+}
+
 const TEMPLATES: readonly LoopCreateInput[] = [
   {
     name: 'Morning Calendar Brief',
@@ -70,6 +87,9 @@ export function LoopsPanel(props: LoopsPanelProps) {
       </div>
 
       <div className="drawer-body">
+        <p className="hint-text">
+          Loops created here or requested in chat persist on disk and survive app restarts.
+        </p>
         <div className="control-group">
           <label className="field-label">Quick templates</label>
           <div className="chip-grid">
@@ -149,6 +169,9 @@ export function LoopsPanel(props: LoopsPanelProps) {
                       <span className={`loop-status status-${job.lastStatus}`}>
                         {job.lastStatus}
                       </span>
+                      {job.enabled && formatNextRun(job.nextRunAt, job.timezone) && (
+                        <> · Next: {formatNextRun(job.nextRunAt, job.timezone)}</>
+                      )}
                     </div>
                   </div>
                   <input
